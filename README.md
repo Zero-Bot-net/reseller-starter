@@ -1,0 +1,125 @@
+# Zero-Bot reseller starter
+
+A small billing site built on the [Zero-Bot](https://zero-bot.net) reseller API. Fork it, add your payment provider and
+your prices, and sell Zero-Bot servers under your own name. Your customers sign in to **your** site and never see
+Zero-Bot.
+
+Python 3.10+, FastAPI, SQLite. One file of app code (`app.py`), one small API client (`zb.py`), plain HTML templates.
+
+> **API version.** This starter uses the reseller API **v1** (`/api/reseller/v1`): webhooks, wallet history
+> (`/transactions`), key scopes, the daily spending cap and `renewalCost`. v1 is being rolled out. If your account
+> doesn't have it yet, the site still starts, but webhooks and some price checks won't work until it does.
+
+You need a Zero-Bot reseller account. The reseller program is by invitation: ask at [zero-bot.net](https://zero-bot.net).
+
+It is a starting point, not a finished shop.
+
+## What it already does right
+
+Keep these when you change it:
+
+| | How |
+|---|---|
+| The API key | `ZB_KEY`, an environment variable on your server. Never in a page, an app or a repository. |
+| Your customers | Your own accounts here: scrypt passwords, sessions in the database, a CSRF token on every form. Zero-Bot never sees their passwords. |
+| Buying and renewing | An order is paid first, then done on Zero-Bot with an `Idempotency-Key` made with the order. After a timeout the same key is sent again, so your wallet is charged once. |
+| Price changes | The most Zero-Bot can charge is sent as `expectedTotal`. A price that rose since is refused (409, nothing taken) instead of sold at a loss. |
+| Panel sign-in | The game panel sends a signed-out customer to `/sso/panel`. This site checks who they are and asks Zero-Bot for a one-use sign-in link. |
+| Staying in step | Webhooks (`/webhooks/zero-bot`, signature checked, each event acted on once), plus a full sync every `SYNC_MINUTES`. |
+
+## What is yours to write
+
+- **Payments.** `pay_stub` in `app.py` only pretends, and only with `STUB_PAYMENTS=1`. Mark an order paid from your
+  provider's own confirmation (its webhook or a verified callback), never from what the customer's browser says.
+- **Prices.** `MARKUP` (30% by default), `buy_cost`, `renew_cost`. The markup is on the most Zero-Bot can charge your
+  wallet, not on the list price: the dearest location's price (`priceTo`), the node's surcharge, and a server's own
+  renewal cost (`renewalCost`).
+- **Refunds.** An order Zero-Bot refused (`failed`, a 4xx answer) took nothing from your wallet, so refund your
+  customer. A 5xx (Cloudflare's 52x too), 408 or 429 doesn't say whether you were charged: the order stays `paid` and the
+  sync retries it with the same key. One still not settled 20 hours after its first try goes to `check` (the key lives 24
+  hours). Look at `GET /transactions` before you refund or finish it.
+- The look, emails to your customers, password reset, and anything else a shop needs.
+
+## Run it
+
+```bash
+git clone https://github.com/Zero-Bot-net/reseller-starter.git
+cd reseller-starter
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+cp .env.example .env    # then fill it in
+set -a; . ./.env; set +a
+.venv/bin/uvicorn app:app --port 8080
+```
+
+[uv](https://docs.astral.sh/uv/) works too: `uv venv .venv && uv pip install -p .venv/bin/python -r requirements.txt`.
+
+To try it on your own machine without real payments, set `STUB_PAYMENTS=1` and `COOKIE_SECURE=0`, then open
+http://127.0.0.1:8080.
+
+For real use, put it behind https (nginx, Caddy). Then, in the Zero-Bot dashboard under **Reseller**:
+
+1. **API:** make a key. This needs two-factor sign-in on your account. The site needs the `manage` and `spend` scopes;
+   add `delete` only if you add deleting. Limit the key to your server's address.
+2. **API → Daily spending cap:** the most a day's orders may take, so a leaked key costs at most that.
+3. **API → Webhook:** `https://<your site>/webhooks/zero-bot`. Its secret goes in `ZB_WEBHOOK_SECRET`.
+4. **Brand → Your own billing site:** `https://<your site>`, so the panel sends your customers to `/sso/panel`.
+
+## Settings
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `ZB_KEY` | your reseller API key (`zbr_…`) | required |
+| `ZB_API` | the API's address | `https://zero-bot.net/api/reseller/v1` |
+| `ZB_WEBHOOK_SECRET` | the webhook's secret; without it every webhook is refused | empty |
+| `SITE_NAME` | your shop's name | `My Hosting` |
+| `DB_PATH` | the SQLite file | `starter.db` |
+| `STUB_PAYMENTS` | `1`: the Pay button marks an order paid. For trying it out only | `0` |
+| `SYNC_MINUTES` | how often the full sync runs | `10` |
+| `SYNC` | `0` turns the background sync off (the tests use this) | `1` |
+| `COOKIE_SECURE` | `0` only for plain-http local testing | `1` |
+
+## How an order flows
+
+```
+customer → /order → order "unpaid" → your payment provider confirms → "paid"
+        → POST /customers/{id}/servers (Idempotency-Key, expectedTotal) → "done"
+             ↘ 4xx refused                → "failed" (refund the customer)
+             ↘ timeout / 5xx / 408 / 429  → stays "paid", the sync retries with the same key
+             ↘ not settled after 20 hours → "check" (look at GET /transactions)
+```
+
+Renewals work the same way through `POST /servers/{id}/renew`.
+
+## Test
+
+```bash
+.venv/bin/pip install pytest && .venv/bin/python -m pytest -q
+```
+
+The tests run the site against a fake API. They cover: signup creates the Zero-Bot customer; the catalog keeps to your
+tiers; a buy that times out is retried with the same key and done once; a refusal fails the order; an in-flight answer
+waits; a form without its token is refused; `/sso/panel` signs in only a signed-in customer; and a webhook is checked
+and acted on once.
+
+## Files
+
+```
+app.py            the site: accounts, orders, panel sign-in, webhooks, sync
+zb.py             the API client and the webhook signature check
+templates/        the pages
+test_starter.py   tests against a fake API
+```
+
+## API reference
+
+The full reference is in the Zero-Bot dashboard (**Reseller → API**), with an OpenAPI file to download. To try the API
+by hand, use [reseller-console](https://github.com/Zero-Bot-net/reseller-console).
+
+## Security
+
+Found a security problem in this starter or the API? Please don't open a public issue. Contact Zero-Bot support through
+[zero-bot.net](https://zero-bot.net) instead.
+
+## License
+
+[MIT](LICENSE)

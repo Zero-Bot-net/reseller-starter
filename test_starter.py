@@ -1,0 +1,340 @@
+"""python -m pytest -q: the starter against a fake Zero-Bot API."""
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+
+os.environ.update(DB_PATH=tempfile.mkstemp(suffix=".db")[1], ZB_KEY="zbr_test", ZB_WEBHOOK_SECRET="whsec_test",
+                  STUB_PAYMENTS="1", SYNC="0", COOKIE_SECURE="0")
+
+import httpx  # noqa: E402
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+import app as starter  # noqa: E402
+import zb  # noqa: E402
+
+
+_ids = iter(range(500, 10_000))
+
+
+class FakeZB:
+    """Records every call; answers like the API."""
+
+    def __init__(self):
+        self.calls = []
+        self.fail_next_with = None
+        self.servers = {}
+        self.customers = []
+
+    def __call__(self, method, path, body=None, idempotency_key=None, params=None):
+        self.calls.append((method, path, body, idempotency_key))
+        if self.fail_next_with:
+            e, self.fail_next_with = self.fail_next_with, None
+            raise e
+        if (method, path) == ("POST", "/customers"):
+            if any(c["email"] == body["email"] for c in self.customers):
+                raise zb.ZBError(409, "You already have a customer with that email or username.")
+            row = {"id": next(_ids), "email": body["email"], "username": body["username"], "servers": 0,
+                   "createdAt": datetime.now(timezone.utc).isoformat()}
+            self.customers.append(row)
+            return {**row, "setPasswordLink": "x"}, {}
+        if (method, path) == ("GET", "/customers"):
+            q = (params or {}).get("q", "")
+            return [c for c in self.customers if q in c["email"] or q in c["username"]], {}
+        if method == "POST" and path.endswith("/servers"):
+            cid = int(path.split("/")[2])
+            row = {"id": 900 + len(self.servers), "userId": cid, "name": body["name"], "status": "installing",
+                   "suspended": False, "plan": {"name": "Starter", "price": 100}, "customerPanelUrl": "https://panel.example/s"}
+            self.servers[row["id"]] = row
+            return row, {}
+        if method == "POST" and path.endswith("/renew"):
+            return {"message": "Renewed"}, {}
+        if method == "POST" and path.endswith("/panel-sso"):
+            return {"url": "https://panel.example/auth/sso/callback?token=t"}, {}
+        if method == "GET" and path.startswith("/servers/"):
+            sid = int(path.split("/")[2])
+            if sid not in self.servers:
+                raise zb.ZBError(404, "Server not found")
+            return self.servers[sid], {}
+        if (method, path) == ("GET", "/servers"):
+            return list(self.servers.values()), {}
+        if (method, path) == ("GET", "/me"):
+            return {"tenant": {"allowedTiers": "basic"}}, {}
+        if (method, path) == ("GET", "/plans"):
+            return {"data": [{"id": 1, "name": "Starter", "tier": "basic", "price": 100, "memory": 1024, "billingCycle": "monthly"},
+                             {"id": 2, "name": "Big", "tier": "premium", "price": 500, "memory": 8192, "billingCycle": "monthly"}]}, {}
+        if (method, path) in (("GET", "/eggs"), ("GET", "/nodes")):
+            return {"data": [{"id": 1, "name": "x"}]}, {}
+        raise AssertionError(f"unexpected {method} {path}")
+
+
+@pytest.fixture()
+def fake(monkeypatch):
+    f = FakeZB()
+    monkeypatch.setattr(zb, "call", f)
+    return f
+
+
+def signed_in(email="a@example.com"):
+    c = TestClient(starter.app, follow_redirects=False)
+    r = c.post("/signup", data={"email": email, "username": email.split("@")[0], "first_name": "A", "last_name": "B",
+                                "password": "correct horse battery"})
+    assert r.status_code == 303, r.text
+    return c
+
+
+def csrf_of(c):
+    return re.search(r'name="csrf" value="([^"]+)"', c.get("/order").text).group(1)
+
+
+def test_webhook_signature():
+    body = b'{"id":1}'
+    t = int(time.time())
+    sig = hmac.new(b"whsec_x", f"{t}.".encode() + body, hashlib.sha256).hexdigest()
+    assert zb.verify_webhook("whsec_x", body, f"t={t},v1={sig}")
+    assert not zb.verify_webhook("whsec_x", body + b" ", f"t={t},v1={sig}")
+    assert not zb.verify_webhook("whsec_y", body, f"t={t},v1={sig}")
+    assert not zb.verify_webhook("whsec_x", body, f"t={t - 301},v1={sig}")
+    assert not zb.verify_webhook("whsec_x", body, "")
+
+
+def test_signup_makes_the_customer_and_the_catalog_keeps_its_tiers(fake):
+    c = signed_in("cat@example.com")
+    assert ("POST", "/customers") == fake.calls[0][:2]
+    page = c.get("/order").text
+    assert "Starter" in page and "Big" not in page
+    assert "130.00" in page  # your price: list + 30%
+
+
+def test_a_signup_whose_account_was_not_saved_can_sign_up_again(fake, monkeypatch):
+    """The Zero-Bot customer was made, then the local save failed: the next
+    signup with the email takes that customer instead of meeting a 409."""
+    real = starter.hash_password
+
+    def locked(pw):
+        raise starter.sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(starter, "hash_password", locked)
+    with pytest.raises(starter.sqlite3.OperationalError):
+        TestClient(starter.app).post("/signup", data={"email": "orphan@example.com", "username": "orphan", "first_name": "A",
+                                                      "last_name": "B", "password": "correct horse battery"})
+    monkeypatch.setattr(starter, "hash_password", real)
+    orphan_id = fake.customers[-1]["id"]
+    signed_in("orphan@example.com")
+    with starter.closing(starter.db()) as d:
+        got = d.execute("SELECT zb_customer_id FROM users WHERE email = ?", ("orphan@example.com",)).fetchone()
+    assert got and got[0] == orphan_id
+    # One that has an account here is not taken again.
+    r = TestClient(starter.app, follow_redirects=False).post("/signup", data={
+        "email": "orphan@example.com", "username": "orphan2", "first_name": "A", "last_name": "B",
+        "password": "correct horse battery"})
+    assert r.status_code == 200 and "has an account" in r.text
+
+
+def test_signup_never_takes_an_older_customer(fake):
+    """A customer you made from the dashboard (or one whose servers were
+    deleted) has no account here and no servers: a stranger signing up with
+    their email must not get it, nor its panel through /sso/panel."""
+    old = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    fake.customers.append({"id": next(_ids), "email": "bob@example.com", "username": "bob", "servers": 0, "createdAt": old})
+    fake.customers.append({"id": next(_ids), "email": "amy@example.com", "username": "amy", "servers": 0})  # no createdAt
+    for email in ("bob@example.com", "amy@example.com"):
+        r = TestClient(starter.app, follow_redirects=False).post("/signup", data={
+            "email": email, "username": email.split("@")[0] + "2", "first_name": "A", "last_name": "B",
+            "password": "correct horse battery"})
+        assert r.status_code == 200 and "already have a customer" in r.text, email
+        with starter.closing(starter.db()) as d:
+            assert not d.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone(), email
+
+
+def test_buy_retries_with_the_same_key_and_is_done_once(fake):
+    c = signed_in("buy@example.com")
+    csrf = csrf_of(c)
+    r = c.post("/order", data={"csrf": csrf, "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 1})
+    oid = int(r.headers["location"].rsplit("/", 1)[1])
+    fake.fail_next_with = httpx.ConnectTimeout("timeout")
+    c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    assert "Still working on it" in c.get(f"/orders/{oid}").text
+    starter.sync_once()  # the sync finishes paid orders
+    buys = [x for x in fake.calls if x[0] == "POST" and x[1].endswith("/servers")]
+    assert len(buys) == 2 and buys[0][3] == buys[1][3] and buys[0][3].startswith("buy-")
+    assert "Done." in c.get(f"/orders/{oid}").text
+    starter.sync_once()
+    assert len([x for x in fake.calls if x[0] == "POST" and x[1].endswith("/servers")]) == 2
+    assert "bot" in c.get("/").text
+
+
+def test_a_refused_buy_fails_and_one_in_flight_waits(fake):
+    c = signed_in("ref@example.com")
+    csrf = csrf_of(c)
+    for err, want in [(zb.ZBError(403, "Insufficient credits"), "Insufficient credits"),
+                      (zb.ZBError(409, "A request with this Idempotency-Key is still running."), "Still working on it")]:
+        r = c.post("/order", data={"csrf": csrf, "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 1})
+        oid = int(r.headers["location"].rsplit("/", 1)[1])
+        fake.fail_next_with = err
+        c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+        assert want in c.get(f"/orders/{oid}").text
+
+
+def test_an_answer_that_does_not_say_keeps_the_order_paid(fake):
+    """A 502/524 from Cloudflare or a 500 may follow a charge that went
+    through; a 429 ran nothing. None of them is a refusal to refund."""
+    c = signed_in("unknown@example.com")
+    csrf = csrf_of(c)
+    for err in (zb.ZBError(502, "Bad Gateway"), zb.ZBError(524, "A timeout occurred"),
+                zb.ZBError(500, "Internal Server Error"), zb.ZBError(429, "Too many requests"),
+                zb.ZBError(409, "The first request with this Idempotency-Key stopped before its answer was saved, so "
+                                "whether it was charged is not known.")):
+        r = c.post("/order", data={"csrf": csrf, "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 1})
+        oid = int(r.headers["location"].rsplit("/", 1)[1])
+        fake.fail_next_with = err
+        c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+        page = c.get(f"/orders/{oid}").text
+        assert "Still working on it" in page and "refunded" not in page, err
+        starter.fulfil(oid)  # the sync's retry, with the same key
+        assert "Done." in c.get(f"/orders/{oid}").text, err
+
+
+def test_an_order_not_settled_within_the_key_life_waits_for_a_person(fake):
+    c = signed_in("old@example.com")
+    csrf = csrf_of(c)
+    r = c.post("/order", data={"csrf": csrf, "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 1})
+    oid = int(r.headers["location"].rsplit("/", 1)[1])
+    fake.fail_next_with = zb.ZBError(502, "Bad Gateway")
+    c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    with starter.closing(starter.db()) as d:
+        d.execute("UPDATE orders SET first_try_at = ? WHERE id = ?", (starter.now() - 21 * 3600, oid))
+        d.commit()
+        key = d.execute("SELECT idem_key FROM orders WHERE id = ?", (oid,)).fetchone()[0]
+    starter.sync_once()
+    assert len([x for x in fake.calls if x[3] == key]) == 1  # the first try only
+    page = c.get(f"/orders/{oid}").text
+    assert "checking this order by hand" in page and "refunded" not in page
+
+
+def test_an_order_paid_a_day_after_it_was_made_is_still_done(fake):
+    """The key's life runs from its first request, not from the order: an
+    order left unpaid for a day and then paid is sent, not set aside."""
+    c = signed_in("late@example.com")
+    csrf = csrf_of(c)
+    r = c.post("/order", data={"csrf": csrf, "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 1})
+    oid = int(r.headers["location"].rsplit("/", 1)[1])
+    with starter.closing(starter.db()) as d:
+        d.execute("UPDATE orders SET created_at = ? WHERE id = ?", (starter.now() - 30 * 3600, oid))
+        d.commit()
+    c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    assert "Done." in c.get(f"/orders/{oid}").text
+    assert [x for x in fake.calls if x[0] == "POST" and x[1].endswith("/servers")]
+
+
+def test_the_price_is_a_markup_on_the_most_zero_bot_charges(fake):
+    plan = {"price": 100, "priceFrom": 90, "priceTo": 140, "billingCycle": "quarterly"}
+    # dearest location 140 + a 10/month node surcharge for 3 months
+    assert starter.buy_cost(plan, {"addedCost": 10}) == 170
+    assert starter.buy_cost({**plan, "preorderTo": 200}, {"addedCost": 0}) == 200
+    assert starter.buy_cost({"price": 100}, None) == 100
+    server = {"renewalPrice": 120, "extraRenewalPrice": 2, "plan": {"price": 100, "billingCycle": "weekly"},
+              "node": {"addedCost": 3}}
+    assert starter.renew_cost(server) == starter.up_to_cent(120 + 5 * 7 / 30)
+    assert starter.renew_cost({"renewalPrice": 0, "plan": {"price": 100}}) == 100
+    # What Zero-Bot says a renewal costs wins: its location can price the plan above list.
+    assert starter.renew_cost({"renewalCost": 131.5, "renewalPrice": 0, "plan": {"price": 100}}) == 131.5
+    assert starter.your_price(starter.buy_cost(plan, {"addedCost": 10})) == 221
+
+
+def test_a_buy_and_a_renew_send_their_cost_as_expected_total(fake):
+    c = signed_in("cost@example.com")
+    csrf = csrf_of(c)
+    r = c.post("/order", data={"csrf": csrf, "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 1})
+    c.post(r.headers["location"] + "/pay", data={"csrf": csrf})
+    buy = [x for x in fake.calls if x[0] == "POST" and x[1].endswith("/servers")][-1]
+    assert buy[2]["expectedTotal"] == 100
+    r = c.post("/order", data={"csrf": csrf, "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 99})
+    assert r.status_code == 400  # a node Zero-Bot does not list
+    sid = max(fake.servers)
+    fake.servers[sid].update(renewalPrice=150)
+    starter.refresh_server(sid)
+    r = c.post(f"/servers/{sid}/renew", data={"csrf": csrf})
+    c.post(r.headers["location"] + "/pay", data={"csrf": csrf})
+    renew = [x for x in fake.calls if x[1] == f"/servers/{sid}/renew"][-1]
+    assert renew[2] == {"cycles": 1, "expectedTotal": 150}
+    assert "195.00" in c.get(r.headers["location"]).text
+
+
+def test_a_form_without_its_token_is_refused(fake):
+    c = signed_in("csrf@example.com")
+    r = c.post("/order", data={"csrf": "wrong", "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 1})
+    assert r.status_code == 403
+
+
+def test_panel_sign_in(fake):
+    anon = TestClient(starter.app, follow_redirects=False)
+    r = anon.get("/sso/panel", params={"state": "S", "panel": "https://panel.example"})
+    assert r.status_code == 303 and r.headers["location"].startswith("/login?next=%2Fsso%2Fpanel")
+    c = signed_in("sso@example.com")
+    r = c.get("/sso/panel", params={"state": "S", "panel": "https://panel.example"})
+    assert r.headers["location"] == "https://panel.example/auth/sso/callback?token=t"
+    assert fake.calls[-1][2] == {"state": "S", "panel": "https://panel.example"}
+
+
+def test_login_next_stays_on_this_site(fake):
+    anon = TestClient(starter.app)
+    for bad in ("//evil.example", "/\\evil.example", "/\\/evil.example", "/\t/evil.example", "/\n/evil.example",
+                "https://evil.example", "evil.example"):
+        assert starter.safe_next(bad) == "/", bad
+    assert 'value="/"' in anon.get("/login", params={"next": "//evil.example"}).text
+    assert starter.safe_next("/orders/3?x=1") == "/orders/3?x=1"
+    assert starter.safe_next("/sso/panel?state=S&panel=https%3A%2F%2Fp") == "/sso/panel?state=S&panel=https%3A%2F%2Fp"
+
+
+def test_webhook_is_verified_and_acted_on_once(fake):
+    fake.servers[777] = {"id": 777, "userId": 1, "name": "w", "status": "running", "suspended": True}
+    c = TestClient(starter.app)
+    body = json.dumps({"id": 42, "type": "server.suspended", "data": {"serverId": 777}}).encode()
+    t = int(time.time())
+    sig = "t=%d,v1=%s" % (t, hmac.new(b"whsec_test", f"{t}.".encode() + body, hashlib.sha256).hexdigest())
+    assert c.post("/webhooks/zero-bot", content=body, headers={"Webhook-Signature": "t=1,v1=00", "Webhook-Id": "42"}).status_code == 401
+    h = {"Webhook-Signature": sig, "Webhook-Id": "42"}
+    assert c.post("/webhooks/zero-bot", content=body, headers=h).text == "ok"
+    assert c.post("/webhooks/zero-bot", content=body, headers=h).text == "seen"
+    assert len([x for x in fake.calls if x[1] == "/servers/777"]) == 1
+
+
+def test_a_webhook_does_its_blocking_work_off_the_event_loop(fake, monkeypatch):
+    import asyncio
+    where = []
+
+    def refresh(sid):
+        try:
+            asyncio.get_running_loop()
+            where.append("event loop")
+        except RuntimeError:
+            where.append("worker thread")
+    monkeypatch.setattr(starter, "refresh_server", refresh)
+    body = json.dumps({"id": 43, "type": "server.renewed", "data": {"serverId": 5}}).encode()
+    t = int(time.time())
+    sig = "t=%d,v1=%s" % (t, hmac.new(b"whsec_test", f"{t}.".encode() + body, hashlib.sha256).hexdigest())
+    r = TestClient(starter.app).post("/webhooks/zero-bot", content=body, headers={"Webhook-Signature": sig, "Webhook-Id": "43"})
+    assert r.text == "ok" and where == ["worker thread"]
+
+
+def test_renew_is_an_order_done_once_and_refreshes_the_server(fake):
+    c = signed_in("renew@example.com")
+    csrf = csrf_of(c)
+    r = c.post("/order", data={"csrf": csrf, "name": "rbot", "plan_id": 1, "egg_id": 1, "node_id": 1})
+    c.post(r.headers["location"] + "/pay", data={"csrf": csrf})
+    sid = int(re.search(r'action="/servers/(\d+)/renew"', c.get("/").text).group(1))
+    fake.servers[sid]["expiresAt"] = "2031-01-01T00:00:00Z"
+    r = c.post(f"/servers/{sid}/renew", data={"csrf": csrf})
+    oid = r.headers["location"]
+    c.post(oid + "/pay", data={"csrf": csrf})
+    assert "Done." in c.get(oid).text
+    renews = [x for x in fake.calls if x[1] == f"/servers/{sid}/renew"]
+    assert len(renews) == 1 and renews[0][3].startswith("renew-")
+    assert "2031-01-01" in c.get("/").text

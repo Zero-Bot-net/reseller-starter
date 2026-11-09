@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <h1>Order a server</h1>
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  <form method="post" action="/order">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label for="name">Server name</label><input id="name" name="name" required maxlength="60" placeholder="my-bot">
+    <label for="plan_id">Plan</label>
+    <select id="plan_id" name="plan_id" required>
+      {% for p in plans %}<option value="{{ p.id }}">{{ p.name }} · {{ p.memory }} MB · from {{ "%.2f"|format(p.yourPrice) }} / {{ p.billingCycle }}</option>{% endfor %}
+    </select>
+    <label for="egg_id">Runs</label>
+    <select id="egg_id" name="egg_id" required>
+      {% for e in eggs %}<option value="{{ e.id }}">{{ e.name }}</option>{% endfor %}
+    </select>
+    <label for="node_id">Location</label>
+    <select id="node_id" name="node_id" required>
+      {% for n in nodes %}<option value="{{ n.id }}">{{ n.name }}{% if n.location %} · {{ n.location }}{% endif %}</option>{% endfor %}
+    </select>
+    <p><button class="primary">Continue to payment</button></p>
+  </form>
+</div>
+{% endblock %}

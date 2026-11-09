@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <div class="row"><h1>Your servers</h1><a class="btn primary" href="/order">Order a server</a></div>
+  {% if not servers %}<p class="muted">No servers yet.</p>{% endif %}
+  <ul class="list">
+  {% for s in servers %}
+    <li class="row">
+      <span><strong>{{ s.name }}</strong>
+        <span class="muted">· {{ (s.plan or {}).name or "plan" }} · {{ "suspended" if s.suspended else s.status }}
+        {% if s.expiresAt %}· paid until {{ s.expiresAt[:10] }}{% endif %}</span></span>
+      <span class="row">
+        {% if s.customerPanelUrl %}<a class="btn" href="{{ s.customerPanelUrl }}" target="_blank" rel="noopener">Open panel</a>{% endif %}
+        <form class="inline" method="post" action="/servers/{{ s.id }}/renew">
+          <input type="hidden" name="csrf" value="{{ csrf }}"><button>Renew</button></form>
+      </span>
+    </li>
+  {% endfor %}
+  </ul>
+</div>
+{% if orders %}
+<div class="card">
+  <h2>Orders</h2>
+  <ul class="list">
+  {% for o in orders %}
+    <li class="row"><span>#{{ o.id }} {{ o.kind }} · {{ o.status }}{% if o.error %} · <span class="error">{{ o.error }}</span>{% endif %}</span>
+      <a class="btn" href="/orders/{{ o.id }}">View</a></li>
+  {% endfor %}
+  </ul>
+</div>
+{% endif %}
+{% endblock %}

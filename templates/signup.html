@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <h1>Make an account</h1>
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  <form method="post" action="/signup">
+    <label for="email">Email</label><input id="email" name="email" type="email" required value="{{ form.email or '' }}" autocomplete="email">
+    <label for="username">Username</label><input id="username" name="username" required pattern="[a-z0-9_-]{3,30}" value="{{ form.username or '' }}" autocapitalize="none">
+    <label for="first_name">First name</label><input id="first_name" name="first_name" required value="{{ form.first_name or '' }}">
+    <label for="last_name">Last name</label><input id="last_name" name="last_name" required value="{{ form.last_name or '' }}">
+    <label for="password">Password (10 or more characters)</label><input id="password" name="password" type="password" required minlength="10" autocomplete="new-password">
+    <p><button class="primary">Make account</button></p>
+  </form>
+</div>
+{% endblock %}

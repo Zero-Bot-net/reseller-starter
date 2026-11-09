@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <h1>Order #{{ order.id }}</h1>
+  <p>{{ "New server " ~ body.name if order.kind == "buy" else "Renew server #" ~ order.server_id }} · <strong>{{ "%.2f"|format(order.price) }}</strong></p>
+  {% if order.status == "unpaid" %}
+    {% if stub %}
+    <p class="muted">Payments are a stub on this site (STUB_PAYMENTS=1): the button below marks the order paid.</p>
+    <form method="post" action="/orders/{{ order.id }}/pay"><input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="primary">Pay (stub)</button></form>
+    {% else %}
+    <p class="error">Payments are not set up yet.</p>
+    {% endif %}
+  {% elif order.status == "paid" %}
+    <p>Paid. {{ order.error or "Setting it up..." }} <a href="/orders/{{ order.id }}">Refresh</a></p>
+  {% elif order.status == "done" %}
+    <p class="ok">Done. {% if order.kind == "buy" %}Your server installs in a minute or two.{% endif %} <a href="/">Your servers</a></p>
+  {% elif order.status == "check" %}
+    <p>Paid. {{ order.error }} We will write to you.</p>
+  {% else %}
+    <p class="error">We could not set it up: {{ order.error }}. Your payment will be refunded.</p>
+  {% endif %}
+</div>
+{% endblock %}
