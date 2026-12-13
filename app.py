@@ -610,6 +610,12 @@ def handle_webhook(raw: bytes, signature: str, event_id: str):
             refresh_server(int(sid))
         except Exception as e:  # noqa: BLE001 - the sync catches up
             log.warning("webhook %s: refresh server %s: %s", event_id, sid, e)
+    if event.get("type") == "wallet.low_balance":
+        # Your Zero-Bot wallet does not hold the auto-renewals due before
+        # `until`: top it up before they fail. Sent at most once a day.
+        d = event.get("data") or {}
+        log.warning("Zero-Bot wallet is %s short of %s needed for %s auto-renewal(s) before %s: top it up",
+                    d.get("short"), d.get("needed"), d.get("servers"), d.get("until"))
     # server.auto_renew_failed: your wallet was short. Top it up, and tell
     # your customer if you want to. server.expired: ask your customer to pay.
     return PlainTextResponse("ok")

@@ -338,3 +338,15 @@ def test_renew_is_an_order_done_once_and_refreshes_the_server(fake):
     renews = [x for x in fake.calls if x[1] == f"/servers/{sid}/renew"]
     assert len(renews) == 1 and renews[0][3].startswith("renew-")
     assert "2031-01-01" in c.get("/").text
+
+
+def test_a_low_balance_warning_is_logged_and_needs_no_server(fake, caplog):
+    body = json.dumps({"id": 44, "type": "wallet.low_balance",
+                       "data": {"balance": 100, "needed": 300, "short": 200, "servers": 2, "until": "2026-11-21T00:00:00Z"}}).encode()
+    t = int(time.time())
+    sig = "t=%d,v1=%s" % (t, hmac.new(b"whsec_test", f"{t}.".encode() + body, hashlib.sha256).hexdigest())
+    with caplog.at_level("WARNING"):
+        r = TestClient(starter.app).post("/webhooks/zero-bot", content=body, headers={"Webhook-Signature": sig, "Webhook-Id": "44"})
+    assert r.text == "ok"
+    assert "200 short of 300 needed for 2 auto-renewal(s)" in caplog.text
+    assert not [x for x in fake.calls if x[1].startswith("/servers/")]
