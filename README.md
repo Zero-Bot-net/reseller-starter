@@ -26,6 +26,7 @@ Keep these when you change it:
 | Managing a server | `/servers/{id}` fetches the server fresh from the API and checks it is the signed-in customer's. From there: renew, change plan (a paid `plan` order, prorated difference in daily rate; a downgrade costs nothing), auto-renew on or off, and delete (confirm dialog; nothing is refunded). Suspending a server is the shop's control, in the `/shop` admin desk (or the Zero-Bot dashboard), never the customer's; a suspended server shows why and stays off until the shop switches it back on. |
 | Account edit | `/account` fills the form from the Zero-Bot customer row and saves it with `PATCH /customers/{id}`; Zero-Bot validates the fields and its message is shown back. |
 | Price changes | The most Zero-Bot can charge is sent as `expectedTotal`. A price that rose since is refused (409, nothing taken) instead of sold at a loss. |
+| What is on sale | `/order` (and the admin's `/shop/buy`) list only server plans of your allowed tiers (`planType: "server"`, so app plans are left out), the server types (eggs) and the sellable locations (nodes) of those tiers, with a node's monthly surcharge shown. An order whose plan, egg and location do not go together is refused with Zero-Bot's own message before any order is made or charged. Renewing reads the server fresh from the API, never this site's cache. |
 | Shop admin | `/shop` is a small desk for the reseller, behind HTTP Basic (`SHOP_ADMIN_PASSWORD`; off, 404, until it is set): the wallet and tenant, customers (suspend, invite, delete), servers (suspend, auto-renew, panel access, delete, renew one cycle, change plan), buying a server for a customer through the reseller API (with `expectedTotal` and an `Idempotency-Key`), wallet transactions, webhook deliveries (test, retry) and the brand / panel-domain settings. Its forms use their own CSRF cookie. |
 | Panel sign-in | The game panel sends a signed-out customer to `/sso/panel`. This site checks who they are and asks Zero-Bot for a one-use sign-in link. |
 | Staying in step | Webhooks (`/webhooks/zero-bot`, signature checked, each event acted on once), plus a full sync every `SYNC_MINUTES`. Every event type is handled: the cache is refreshed for any event with `data.serverId`; `wallet.low_balance`, `server.auto_renew_failed` and `server.expired` log a warning; `ping` logs the test webhook. |
@@ -138,7 +139,8 @@ Renewals work the same way through `POST /servers/{id}/renew`. Plan changes are 
 ```
 
 The tests run the site against a fake API. They cover: signup creates the Zero-Bot customer; the catalog keeps to your
-tiers; a buy that times out is retried with the same key and done once; a refusal fails the order; an in-flight answer
+tiers; the catalog leaves out app plans and unsellable nodes; an order with a mismatched egg or node is refused before it is
+made; a buy that times out is retried with the same key and done once; a refusal fails the order; an in-flight answer
 waits; a form without its token is refused; `/sso/panel` signs in only a signed-in customer; a webhook is checked and
 acted on once, and every event type is logged; a server page shows only its owner's server and its actions call the API;
 a plan change is a paid order done once; the account edit updates Zero-Bot and the local email; the shop admin desk is
@@ -146,7 +148,9 @@ a plan change is a paid order done once; the account edit updates Zero-Bot and t
 call the API and clean up local sessions, users and cached rows; the shop admin buys a server for a customer
 (plan, egg, node, cycles, `expectedTotal`, idempotency key) and renews or changes plan from the server page (allowed
 plans only), showing the API's refusals back; its transactions, webhook deliveries (test/retry), brand save and
-panel-domain set/verify/remove call the API and show its refusals back.
+panel-domain set/verify/remove call the API and show its refusals back; a customer renewal reads the server fresh
+(not the cache), a completed order shows the plan, server type and location and links to the server, and an
+unexpected Zero-Bot failure answers 502 with its message instead of a traceback.
 
 ## Files
 
