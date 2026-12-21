@@ -1809,6 +1809,16 @@ def test_shop_dashboard_http_failure_is_a_502(fake, monkeypatch):
     assert r.status_code == 200 and "Bad Gateway" in r.text
 
 
+def test_shop_admin_refuses_non_ascii_basic_credentials_with_401(fake, monkeypatch):
+    monkeypatch.setattr(starter.config, "SHOP_ADMIN_PASSWORD", "pw")
+    monkeypatch.setattr(starter.config, "SHOP_ADMIN_USER", "admin")
+    anon = TestClient(starter.app, follow_redirects=False)
+    for creds in ("admín:pw", "admin:päpw", "ádmín:päpw"):
+        token = base64.b64encode(creds.encode()).decode()
+        r = anon.get("/shop", headers={"Authorization": f"Basic {token}"})
+        assert r.status_code == 401, creds
+
+
 def test_a_customer_chooses_cycles_on_the_order_page(fake):
     c = signed_in("cycles@example.com")
     page = c.get("/order").text

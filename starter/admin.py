@@ -50,8 +50,8 @@ def auth_ok(request: Request) -> bool:
     user, sep, pw = got.partition(":")
     if not sep:
         return False
-    return bool(secrets.compare_digest(user, config.SHOP_ADMIN_USER)
-                & secrets.compare_digest(pw, password))
+    return bool(secrets.compare_digest(user.encode("utf-8"), config.SHOP_ADMIN_USER.encode("utf-8"))
+                & secrets.compare_digest(pw.encode("utf-8"), password.encode("utf-8")))
 
 
 def require_admin(request: Request):
