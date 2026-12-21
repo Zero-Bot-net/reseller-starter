@@ -4,6 +4,7 @@ import json
 from contextlib import closing
 from urllib.parse import urlencode
 
+import httpx
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
@@ -37,7 +38,7 @@ def home(request: Request):
     if go:
         return go
     with closing(db()) as c:
-        orders_rows = c.execute("SELECT * FROM orders WHERE user_id = ? AND status != 'done' ORDER BY id DESC LIMIT 10",
+        orders_rows = c.execute("SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 10",
                                 (user["id"],)).fetchall()
     return web.page(request, "home.html", servers=servers.my_servers(user), orders=orders_rows,
                     ok=request.query_params.get("ok", ""))
@@ -191,7 +192,24 @@ def order_view(request: Request, oid: int):
     o = orders.my_order(user, oid)
     if not o:
         return PlainTextResponse("No such order.", status_code=404)
-    return web.page(request, "pay.html", order=o, body=json.loads(o["body"]), stub=config.STUB_PAYMENTS)
+    body = json.loads(o["body"])
+    buy_plan = buy_egg = buy_node = ""
+    if o["kind"] == "buy":
+        # The names picked when the order was made, from the catalog now; a
+        # catalog failure just leaves them out, the payment page still works.
+        try:
+            plans, eggs, nodes = catalog.catalog()
+            plan = next((p for p in plans if p.get("id") == body.get("planId")), None)
+            egg = next((e for e in eggs if e.get("id") == body.get("eggId")), None)
+            node = next((n for n in nodes if n.get("id") == body.get("nodeId")), None)
+            buy_plan = (plan or {}).get("name") or ""
+            buy_egg = (egg or {}).get("name") or ""
+            buy_node = " · ".join(x for x in ((node or {}).get("name") or "",
+                                              (node or {}).get("locationName") or "") if x)
+        except (zb.ZBError, httpx.HTTPError):
+            pass
+    return web.page(request, "pay.html", order=o, body=body, stub=config.STUB_PAYMENTS,
+                    buy_plan=buy_plan, buy_egg=buy_egg, buy_node=buy_node)
 
 
 @router.post("/orders/{oid}/pay")

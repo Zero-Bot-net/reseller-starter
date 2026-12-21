@@ -3,6 +3,9 @@
 <div class="card">
   <h1>Order #{{ order.id }}</h1>
   <p>{% if order.kind == "buy" %}New server {{ body.name }}{% elif order.kind == "plan" %}Change plan: {{ body.newPlanName }} on server #{{ order.server_id }}{% else %}Renew server #{{ order.server_id }}{% endif %} · <strong>{{ "%.2f"|format(order.price) }}</strong></p>
+  {% if order.kind == "buy" and (buy_plan or buy_egg or buy_node) %}
+  <p class="muted">{% if buy_plan %}Plan {{ buy_plan }}{% endif %}{% if buy_plan and (buy_egg or buy_node) %} · {% endif %}{% if buy_egg %}Server type {{ buy_egg }}{% endif %}{% if buy_egg and buy_node %} · {% endif %}{% if buy_node %}Location {{ buy_node }}{% endif %}</p>
+  {% endif %}
   {% if order.status == "unpaid" %}
     {% if stub %}
     <p class="muted">Payments are a stub on this site (STUB_PAYMENTS=1): the button below marks the order paid.</p>
@@ -14,7 +17,7 @@
   {% elif order.status == "paid" %}
     <p>Paid. {{ order.error or "Setting it up..." }} <a href="/orders/{{ order.id }}">Refresh</a></p>
   {% elif order.status == "done" %}
-    <p class="ok">Done. {% if order.kind == "buy" %}Your server installs in a minute or two.{% elif order.kind == "plan" %}Its plan has been changed.{% endif %} <a href="/">Your servers</a></p>
+    <p class="ok">Done. {% if order.kind == "buy" %}Your server installs in a minute or two.{% elif order.kind == "plan" %}Its plan has been changed.{% endif %} {% if order.server_id %}<a href="/servers/{{ order.server_id }}">Open your server</a> · {% endif %}<a href="/">Your servers</a></p>
   {% elif order.status == "check" %}
     <p>Paid. {{ order.error }} We will write to you.</p>
   {% else %}

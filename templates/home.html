@@ -22,7 +22,7 @@
 </div>
 {% if orders %}
 <div class="card">
-  <h2>Orders</h2>
+  <h2>Recent orders</h2>
   <ul class="list">
   {% for o in orders %}
     <li class="row"><span>#{{ o.id }} {{ o.kind }} · {{ o.status }}{% if o.error %} · <span class="error">{{ o.error }}</span>{% endif %}</span>

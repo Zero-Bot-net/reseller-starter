@@ -1546,6 +1546,24 @@ def test_a_customer_renew_uses_a_fresh_server_row_not_the_cache(fake):
     assert "195.00" in c.get(oid).text
 
 
+def test_a_done_buy_order_shows_its_details_and_links_to_the_server(fake):
+    c = signed_in("details@example.com")
+    fake.nodes[0].update(name="eu-west", locationName="Germany")
+    csrf = csrf_of(c)
+    r = c.post("/order", data={"csrf": csrf, "name": "detailbot", "plan_id": 1, "egg_id": 1, "node_id": 1})
+    oid = int(r.headers["location"].rsplit("/", 1)[1])
+    unpaid = c.get(f"/orders/{oid}").text
+    for want in ("Plan Starter", "Server type python3", "Location eu-west · Germany"):
+        assert want in unpaid, want
+    c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    sid = max(fake.servers)
+    page = c.get(f"/orders/{oid}").text
+    assert "Done." in page and f'href="/servers/{sid}"' in page and "Open your server" in page
+    assert "Plan Starter" in page and "Server type python3" in page and "eu-west · Germany" in page
+    home = c.get("/").text
+    assert "Recent orders" in home and f'href="/orders/{oid}"' in home and f"#{oid}" in home
+
+
 def test_shop_buy_refuses_an_incompatible_egg_or_node(fake, monkeypatch):
     cid = _admin_customer(fake, "incompat@example.com")
     c = admin_client(monkeypatch)
