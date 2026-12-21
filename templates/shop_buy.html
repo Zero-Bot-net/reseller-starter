@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <div class="row"><h1>Buy a server</h1>
+    <span class="row">
+      <a class="btn" href="/shop/servers">Servers</a>
+      <a class="btn" href="/shop/customers">Customers</a>
+    </span>
+  </div>
+  {% if ok %}<p class="ok">{{ ok }}</p>{% endif %}
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  <p class="muted">Buys the server for this customer with your Zero-Bot wallet credits (through the reseller API);
+    there is no customer payment step here. <code>expectedTotal</code> is sent as the most the buy may charge your wallet.</p>
+  {% if me %}<p class="muted">Wallet credits: {{ "%.2f"|format(me.credits or 0) }}{% if me.spentToday is defined %} · spent today {{ "%.2f"|format(me.spentToday or 0) }}{% endif %}</p>{% endif %}
+  <form method="post" action="/shop/buy">
+    <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}">
+    <input type="hidden" name="idem_key" value="{{ idem_key }}">
+    <label for="customer_id">Customer</label>
+    <select id="customer_id" name="customer_id" required>
+      {% for c in customers %}<option value="{{ c.id }}"{% if (c.id|string) == customer_id %} selected{% endif %}>{{ c.id }}{% if c.email or c.username %} · {{ c.email or c.username }}{% endif %}</option>{% endfor %}
+    </select>
+    {% if not customers %}<p class="muted">No customers loaded.</p>{% endif %}
+    <label for="name">Server name</label>
+    <input id="name" name="name" required maxlength="60" placeholder="my-bot">
+    <label for="plan_id">Plan</label>
+    <select id="plan_id" name="plan_id" required>
+      {% for p in plans %}<option value="{{ p.id }}">{{ p.name }} · {{ p.billingCycle }} · max {{ "%.2f"|format(p.maxCost) }}/cycle</option>{% endfor %}
+    </select>
+    <label for="egg_id">Runs</label>
+    <select id="egg_id" name="egg_id" required>
+      {% for e in eggs %}<option value="{{ e.id }}">{{ e.id }} · {{ e.name }}</option>{% endfor %}
+    </select>
+    <label for="node_id">Location</label>
+    <select id="node_id" name="node_id" required>
+      {% for n in nodes %}<option value="{{ n.id }}">{{ n.name }}{% if n.locationName %} · {{ n.locationName }}{% endif %}{% if n.addedCost %} · +{{ "%.2f"|format(n.addedCost) }}/month{% endif %}</option>{% endfor %}
+    </select>
+    <label for="cycles">Cycles</label>
+    <input id="cycles" name="cycles" type="number" min="1" max="100" value="1" required>
+    <p><button class="primary">Buy server</button></p>
+  </form>
+</div>
+{% endblock %}

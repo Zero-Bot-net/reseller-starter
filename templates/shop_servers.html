@@ -1,7 +1,9 @@
 {% extends "base.html" %}
 {% block body %}
 <div class="card">
-  <div class="row"><h1>Servers</h1></div>
+  <div class="row"><h1>Servers</h1>
+    <span class="row"><a class="btn primary" href="/shop/buy">Buy a server</a></span>
+  </div>
   {% if ok %}<p class="ok">{{ ok }}</p>{% endif %}
   {% if error %}<p class="error">{{ error }}</p>{% endif %}
   <form method="get" action="/shop/servers" class="row">

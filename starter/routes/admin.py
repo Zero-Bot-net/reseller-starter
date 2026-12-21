@@ -3,8 +3,9 @@
 Every page is behind /shop's Basic auth and refills from the reseller API,
 so it shows what Zero-Bot has now rather than this site's cache. Actions
 change the customer or server on Zero-Bot, then clean up what this site
-kept locally (sessions, the users row, the cached server row). Renewing and
-plan changes stay with the customer's own server page.
+kept locally (sessions, the users row, the cached server row). The desk can
+also buy a server for any customer through the reseller API, with an
+Idempotency-Key on every charge.
 
 Wallet transactions, webhook deliveries and brand / panel-domain settings
 are read or changed here too; anything only the signed-in Zero-Bot dashboard
@@ -12,13 +13,15 @@ may change (daily cap, webhook URL/secret, API keys) is shown as a note.
 """
 
 import logging
+import secrets
 from contextlib import closing
 
+import httpx
 from fastapi import APIRouter, Depends, Form, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
 import zb
-from starter import servers
+from starter import catalog, servers
 from starter.admin import admin_page, back, check_csrf, require_admin
 from starter.db import db
 
@@ -56,6 +59,12 @@ def _refresh(server_id: int):
         log.warning("refresh of server %s after an admin action failed: %s", server_id, e)
 
 
+def _no_answer():
+    return PlainTextResponse(
+        "Zero-Bot did not answer. Check the server list and your wallet transactions before trying again.",
+        status_code=502)
+
+
 # ------------------------------------------------------------------ dashboard
 
 @router.get("", response_class=HTMLResponse)
@@ -67,6 +76,75 @@ def dashboard(request: Request):
         error = error or e.message
     return admin_page(request, "shop_dashboard.html", me=me, ok=request.query_params.get("ok", ""),
                       error=error)
+
+
+# ------------------------------------------------------------------ buy a server
+
+@router.get("/buy", response_class=HTMLResponse)
+def buy_page(request: Request, customer_id: str = ""):
+    customer_id = customer_id.strip()
+    customers, error = [], request.query_params.get("error", "")
+    try:
+        customers, _headers = zb.call("GET", "/customers", params={"limit": 500})
+    except zb.ZBError as e:
+        error = error or e.message
+    except httpx.HTTPError:
+        error = error or "Zero-Bot did not answer."
+    plans, eggs, nodes = [], [], []
+    try:
+        plans, eggs, nodes = catalog.catalog()
+    except zb.ZBError as e:
+        error = error or e.message
+    except httpx.HTTPError:
+        error = error or "Zero-Bot did not answer."
+    me = {}
+    try:
+        me = zb.get("/me")
+    except (zb.ZBError, httpx.HTTPError):
+        me = {}
+    for p in plans:
+        p["maxCost"] = catalog.buy_cost(p, None)
+    if customer_id and not any(str(c.get("id")) == customer_id for c in customers):
+        customers = [{"id": customer_id, "email": "", "username": ""}, *customers]
+    return admin_page(request, "shop_buy.html", customers=customers, customer_id=customer_id,
+                      plans=plans, eggs=eggs, nodes=nodes, me=me if isinstance(me, dict) else {},
+                      idem_key="panel-buy-" + secrets.token_hex(12),
+                      ok=request.query_params.get("ok", ""), error=error)
+
+
+@router.post("/buy")
+def buy_server(request: Request, csrf_admin: str = Form(""), customer_id: int = Form(0), name: str = Form(""),
+               plan_id: int = Form(0), egg_id: int = Form(0), node_id: int = Form(0), cycles: int = Form(0),
+               idem_key: str = Form("")):
+    go = check_csrf(request, csrf_admin)
+    if go:
+        return go
+    if not 1 <= cycles <= 100:
+        return back("/shop/buy", error="Cycles must be between 1 and 100.", customer_id=str(customer_id))
+    try:
+        plans, eggs, nodes = catalog.catalog()
+    except zb.ZBError as e:
+        return back("/shop/buy", error=e.message, customer_id=str(customer_id))
+    except httpx.HTTPError:
+        return _no_answer()
+    plan = next((p for p in plans if p.get("id") == plan_id), None)
+    egg = next((e for e in eggs if e.get("id") == egg_id), None)
+    node = next((n for n in nodes if n.get("id") == node_id), None)
+    if not plan or not egg or not node:
+        return back("/shop/buy", error="No such plan, server type or location.", customer_id=str(customer_id))
+    cost = catalog.up_to_cent(catalog.buy_cost(plan, node) * cycles)
+    key = idem_key.strip() or ("panel-buy-" + secrets.token_hex(12))
+    body = {"name": name.strip()[:60] or "server", "planId": plan_id, "eggId": egg_id, "nodeId": node_id,
+            "cycles": cycles, "expectedTotal": cost}
+    try:
+        row, _ = zb.call("POST", f"/customers/{customer_id}/servers", body, idempotency_key=key)
+    except zb.ZBError as e:
+        return back("/shop/buy", error=e.message, customer_id=str(customer_id))
+    except httpx.HTTPError:
+        return _no_answer()
+    servers.store_server(row)
+    return back(f"/shop/servers/{row['id']}",
+                ok=f"Server bought (id {row['id']}, {plan.get('name') or 'plan'}), charged up to {cost:.2f}.")
 
 
 # ------------------------------------------------------------------ customers

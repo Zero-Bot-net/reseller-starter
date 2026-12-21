@@ -144,9 +144,11 @@ class FakeZB:
             return {"message": "Customer deleted."}, {}
         if method == "POST" and path.endswith("/servers"):
             cid = int(path.split("/")[2])
+            plan = next((p for p in PLANS if p["id"] == body.get("planId")), PLANS[0])
             row = {"id": 900 + len(self.servers), "userId": cid, "name": body["name"], "status": "installing",
                    "suspended": False, "suspendSource": "", "autoRenew": False, "identifier": f"srv{len(self.servers)}",
-                   "plan": dict(PLANS[0]), "customerPanelUrl": "https://panel.example/s"}
+                   "plan": dict(plan),
+                   "customerPanelUrl": "https://panel.example/s"}
             self.servers[row["id"]] = row
             return row, {}
         if method == "POST" and path.endswith("/renew"):
@@ -1282,3 +1284,95 @@ def test_shop_settings_brand_and_panel_domain(fake, monkeypatch):
     assert ("DELETE", "/panel-domain") in [x[:2] for x in fake.calls]
     page = c.get(r.headers["location"]).text
     assert "Panel domain removed" in page and "No panel domain set." in page
+
+
+# ------------------------------------------------- shop admin buy, renew and plan
+
+def _admin_customer(fake, email="buyer@example.com"):
+    cid = next(_ids)
+    fake.customers.append({"id": cid, "email": email, "username": email.split("@")[0], "firstName": "B",
+                           "lastName": "U", "servers": 0, "suspended": False, "suspendedBy": "",
+                           "createdAt": "2026-01-02T03:04:05Z"})
+    return cid
+
+
+def test_shop_buy_page_shows_customers_catalog_and_wallet(fake, monkeypatch):
+    cid = _admin_customer(fake)
+    c = admin_client(monkeypatch)
+    anon = TestClient(starter.app, follow_redirects=False)
+    assert anon.get("/shop/buy").status_code == 401
+    r = c.get("/shop/buy")
+    assert r.status_code == 200, r.text
+    body = r.text
+    for want in ("Buy a server", str(cid), "buyer@example.com", "Starter", "Starter Plus",
+                 "346.67", 'action="/shop/buy"', 'href="/shop/servers"', 'href="/shop/customers"',
+                 'name="csrf_admin"', 'name="cycles"', 'min="1"', 'max="100"',
+                 'expectedTotal', "no customer payment step"):
+        assert want in body, want
+    assert re.search(r'name="idem_key" value="panel-buy-[0-9a-f]{24}"', body)
+    call = [x for x in fake.calls if x[0] == "GET" and x[1] == "/customers"][-1]
+    assert call[4] == {"limit": 500}
+    r = c.get("/shop/buy", params={"customer_id": str(cid)})
+    assert f'value="{cid}" selected' in r.text
+    r = c.get("/shop/buy", params={"customer_id": "4242"})
+    assert 'value="4242" selected' in r.text
+    fake.fail_route[("GET", "/plans")] = zb.ZBError(502, "Bad Gateway")
+    r = c.get("/shop/buy")
+    assert r.status_code == 200 and "Bad Gateway" in r.text
+
+
+def test_shop_buy_buys_a_server_for_a_customer(fake, monkeypatch):
+    cid = _admin_customer(fake, "buyfor@example.com")
+    c = admin_client(monkeypatch)
+    page = c.get("/shop/buy")
+    token = re.search(r'name="csrf_admin" value="([^"]+)"', page.text).group(1)
+    key = re.search(r'name="idem_key" value="(panel-buy-[0-9a-f]+)"', page.text).group(1)
+    r = c.post("/shop/buy", data={"csrf_admin": token, "customer_id": cid, "name": "  hello bot  ",
+                                  "plan_id": 1, "egg_id": 1, "node_id": 1, "cycles": 2, "idem_key": key})
+    assert r.status_code == 303 and r.headers["location"].startswith("/shop/servers/900?ok=")
+    buy = [x for x in fake.calls if x[0] == "POST" and x[1] == f"/customers/{cid}/servers"][-1]
+    assert buy[2] == {"name": "hello bot", "planId": 1, "eggId": 1, "nodeId": 1, "cycles": 2,
+                      "expectedTotal": catalog.up_to_cent(catalog.buy_cost(PLANS[0], {"addedCost": 0}) * 2)}
+    assert buy[2]["expectedTotal"] == 200.0
+    assert buy[3] == key and buy[3].startswith("panel-buy-")
+    assert fake.servers[900]["userId"] == cid and fake.servers[900]["name"] == "hello bot"
+    with starter.closing(starter.db()) as d:
+        cached = json.loads(d.execute("SELECT row FROM servers WHERE id = 900").fetchone()[0])
+    assert cached["name"] == "hello bot" and cached["plan"]["id"] == 1
+    followed = c.get(r.headers["location"])
+    assert followed.status_code == 200
+    for want in ("hello bot", "Server bought (id 900, Starter)", "charged up to 200.00",
+                 "Open the customer's panel"):
+        assert want in followed.text, want
+
+
+def test_shop_buy_refuses_bad_input_and_shows_api_errors(fake, monkeypatch):
+    cid = _admin_customer(fake)
+    c = admin_client(monkeypatch)
+    token = re.search(r'name="csrf_admin" value="([^"]+)"', c.get("/shop/buy").text).group(1)
+    base = {"csrf_admin": token, "customer_id": cid, "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 1,
+            "cycles": 1, "idem_key": "panel-buy-fixed"}
+    for csrf in ("", "wrong"):
+        r = c.post("/shop/buy", data={**base, "csrf_admin": csrf})
+        assert r.status_code == 403
+    for cycles in ("0", "101", "-1"):
+        before = len(fake.calls)
+        r = c.post("/shop/buy", data={**base, "cycles": cycles})
+        assert r.status_code == 303 and r.headers["location"].startswith("/shop/buy?error=")
+        assert len(fake.calls) == before  # refused before the catalog or API
+        assert "Cycles must be between 1 and 100." in c.get(r.headers["location"]).text
+    for field in ("plan_id", "node_id", "egg_id"):
+        r = c.post("/shop/buy", data={**base, field: 999})
+        assert r.status_code == 303 and "error=" in r.headers["location"]
+        assert "No such plan, server type or location." in c.get(r.headers["location"]).text
+    assert not [x for x in fake.calls if x[0] == "POST" and x[1].endswith("/servers")]
+    fake.fail_route[("POST", f"/customers/{cid}/servers")] = zb.ZBError(
+        409, "This plan is sold for: 1, 3, 6, 12 cycles")
+    r = c.post("/shop/buy", data=base)
+    assert r.status_code == 303 and "error=" in r.headers["location"]
+    page = c.get(r.headers["location"]).text
+    assert 'class="error"' in page and "This plan is sold for: 1, 3, 6, 12 cycles" in page
+    assert not fake.servers
+    call = [x for x in fake.calls if x[0] == "POST" and x[1] == f"/customers/{cid}/servers"][-1]
+    assert call[2]["expectedTotal"] == 100.0 and call[3] == "panel-buy-fixed"
+

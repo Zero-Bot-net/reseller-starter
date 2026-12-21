@@ -26,6 +26,7 @@
         <td>{{ (c.createdAt or "")[:10] }}</td>
         <td>
           <div class="row">
+            <a class="btn small" href="/shop/buy?customer_id={{ c.id }}">Buy</a>
             {% if c.suspended %}
             <form method="post" action="/shop/customers/{{ c.id }}/unsuspend">
               <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}"><button class="small">Unsuspend</button></form>
