@@ -1356,7 +1356,8 @@ def test_shop_buy_buys_a_server_for_a_customer(fake, monkeypatch):
     followed = c.get(r.headers["location"])
     assert followed.status_code == 200
     for want in ("hello bot", "Server bought (id 900, Starter)", "charged up to 200.00",
-                 "Open the customer's panel", "Renew one cycle", "Change plan"):
+                 "Open the customer's panel", "Renew one cycle",
+                 "Renew the server first to change its plan."):
         assert want in followed.text, want
 
 
@@ -1365,7 +1366,7 @@ def test_shop_buy_refuses_bad_input_and_shows_api_errors(fake, monkeypatch):
     c = admin_client(monkeypatch)
     token = re.search(r'name="csrf_admin" value="([^"]+)"', c.get("/shop/buy").text).group(1)
     base = {"csrf_admin": token, "customer_id": cid, "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 1,
-            "cycles": 1, "idem_key": "panel-buy-fixed"}
+            "cycles": 1, "idem_key": "panel-buy-0123456789abcdef01234567"}
     for csrf in ("", "wrong"):
         r = c.post("/shop/buy", data={**base, "csrf_admin": csrf})
         assert r.status_code == 403
@@ -1388,7 +1389,7 @@ def test_shop_buy_refuses_bad_input_and_shows_api_errors(fake, monkeypatch):
     assert 'class="error"' in page and "This plan is sold for: 1, 3, 6, 12 cycles" in page
     assert not fake.servers
     call = [x for x in fake.calls if x[0] == "POST" and x[1] == f"/customers/{cid}/servers"][-1]
-    assert call[2]["expectedTotal"] == 100.0 and call[3] == "panel-buy-fixed"
+    assert call[2]["expectedTotal"] == 100.0 and call[3] == "panel-buy-0123456789abcdef01234567"
 
 
 def test_shop_server_detail_offers_renew_and_plan_options(fake, monkeypatch):
@@ -1437,7 +1438,10 @@ def test_shop_server_renew_from_admin_desk(fake, monkeypatch):
     assert "term has ended" in c.get(r.headers["location"]).text
     fake.fail_route[("POST", "/servers/701/renew")] = httpx.ConnectTimeout("timeout")
     r = c.post("/shop/servers/701/renew", data={"csrf_admin": token, "idem_key": key})
-    assert r.status_code == 502 and "Zero-Bot did not answer" in r.text
+    assert r.status_code == 303 and "error=" in r.headers["location"] and "idem_renew=" + key in r.headers["location"]
+    page = c.get(r.headers["location"]).text
+    assert "Zero-Bot did not answer" in page
+    assert re.search(r'name="idem_key" value="' + key + r'"', page)
 
 
 def test_shop_server_change_plan_from_admin_desk(fake, monkeypatch):
@@ -1464,10 +1468,12 @@ def test_shop_server_change_plan_from_admin_desk(fake, monkeypatch):
     finally:
         PLANS.remove(retiring)
     assert not [x for x in fake.calls if x[0] == "POST" and x[1] == "/servers/702/plan"]
+    want = catalog.plan_change_estimate(fake.servers[702], PLANS[2], None)
+    assert want > 0
     r = c.post("/shop/servers/702/plan", data={"csrf_admin": token, "new_plan_id": 3, "idem_key": key})
     assert r.status_code == 303 and r.headers["location"].startswith("/shop/servers/702?ok=")
     call = [x for x in fake.calls if x[0] == "POST" and x[1] == "/servers/702/plan"][-1]
-    assert call[2] == {"newPlanId": 3} and call[3] == key and call[3].startswith("panel-plan-")
+    assert call[2] == {"newPlanId": 3, "expectedTotal": want} and call[3] == key and call[3].startswith("panel-plan-")
     assert fake.servers[702]["plan"]["id"] == 3
     followed = c.get(r.headers["location"]).text
     assert "Plan change done." in followed and "Starter Plus" in followed
@@ -1661,6 +1667,28 @@ def test_a_customer_plan_change_uses_the_nodes_exact_price_and_sends_expected_to
     assert call[2] == {"newPlanId": 3, "expectedTotal": 10.0}
 
 
+def test_the_order_page_and_buy_store_the_chosen_nodes_price(fake, monkeypatch):
+    fake.nodes = [
+        {"id": 1, "name": "dear", "panelId": 1, "tier": "basic", "sellable": True,
+         "exactPrices": {"1": 120}, "addedCost": 12},
+        {"id": 2, "name": "cheap", "panelId": 1, "tier": "basic", "sellable": True,
+         "exactPrices": {"1": 100}, "addedCost": 0},
+    ]
+    c = signed_in("nodeprice@example.com")
+    page = c.get("/order").text
+    assert "from 130.00" in page
+    csrf = csrf_of(c)
+    r = c.post("/order", data={"csrf": csrf, "name": "dearbot", "plan_id": 1, "egg_id": 1, "node_id": 1})
+    oid = int(r.headers["location"].rsplit("/", 1)[1])
+    with starter.closing(starter.db()) as d:
+        o = d.execute("SELECT price, body FROM orders WHERE id = ?", (oid,)).fetchone()
+    assert o["price"] == 171.6
+    assert json.loads(o["body"])["expectedTotal"] == 132.0
+    admin = admin_client(monkeypatch)
+    page = admin.get("/shop/buy").text
+    assert "up to 171.60/cycle" in page
+
+
 def test_retiring_plans_are_off_sale_everywhere(fake, monkeypatch):
     retiring = {"id": 7, "name": "Going Away", "tier": "basic", "panelId": 1, "planType": "server",
                 "price": 100, "priceTo": 100, "memory": 1024, "billingCycle": "monthly",
@@ -1698,6 +1726,87 @@ def test_the_server_page_links_its_orders(fake):
     plan_oid = int(r.headers["location"].rsplit("/", 1)[1])
     page = c.get(f"/servers/{sid}").text
     assert f'href="/orders/{plan_oid}"' in page and f"#{plan_oid} plan · unpaid" in page
+
+
+def test_admin_buy_keeps_its_idempotency_key_on_errors_and_a_retry(fake, monkeypatch):
+    cid = _admin_customer(fake, "keybuy@example.com")
+    c = admin_client(monkeypatch)
+    page = c.get("/shop/buy").text
+    token = re.search(r'name="csrf_admin" value="([^"]+)"', page).group(1)
+    key = re.search(r'name="idem_key" value="(panel-buy-[0-9a-f]{24})"', page).group(1)
+    base = {"csrf_admin": token, "customer_id": cid, "name": "bot", "plan_id": 1, "egg_id": 1,
+            "node_id": 1, "cycles": 1, "idem_key": key}
+    r = c.post("/shop/buy", data={**base, "cycles": 0})
+    assert r.status_code == 303 and "idem_key=" + key in r.headers["location"]
+    fake.fail_route[("POST", f"/customers/{cid}/servers")] = zb.ZBError(502, "Bad Gateway")
+    r = c.post("/shop/buy", data=base)
+    assert r.status_code == 303 and "idem_key=" + key in r.headers["location"]
+    page = c.get(r.headers["location"]).text
+    assert "Bad Gateway" in page and re.search(r'name="idem_key" value="' + key + r'"', page)
+    fake.fail_route[("POST", f"/customers/{cid}/servers")] = zb.ZBError(403, "Insufficient credits")
+    r = c.post("/shop/buy", data={**base, "idem_key": key})
+    assert "idem_key=" + key in r.headers["location"]
+    page = c.get(r.headers["location"]).text
+    assert "Insufficient credits" in page and re.search(r'name="idem_key" value="' + key + r'"', page)
+    r = c.post("/shop/buy", data={**base, "idem_key": key})
+    assert r.status_code == 303 and r.headers["location"].startswith("/shop/servers/900?ok=")
+    call = [x for x in fake.calls if x[0] == "POST" and x[1] == f"/customers/{cid}/servers"][-1]
+    assert call[3] == key
+    fresh = re.search(r'name="idem_key" value="(panel-buy-[0-9a-f]{24})"', c.get("/shop/buy").text).group(1)
+    assert fresh != key
+
+
+def test_admin_renew_and_plan_keep_their_keys_across_retryable_409(fake, monkeypatch):
+    fake.servers[704] = {"id": 704, "userId": 42, "name": "keybot", "status": "running",
+                         "suspended": False, "autoRenew": False, "expiresAt": "2035-01-01T00:00:00Z",
+                         "renewalCost": 120.0, "plan": dict(PLANS[0])}
+    c = admin_client(monkeypatch)
+    page = c.get("/shop/servers/704").text
+    token = re.search(r'name="csrf_admin" value="([^"]+)"', page).group(1)
+    renew_key = re.search(r'name="idem_key" value="(panel-renew-[0-9a-f]{24})"', page).group(1)
+    plan_key = re.search(r'name="idem_key" value="(panel-plan-[0-9a-f]{24})"', page).group(1)
+    fake.fail_route[("POST", "/servers/704/renew")] = zb.ZBError(
+        409, "A request with this Idempotency-Key is still running.")
+    r = c.post("/shop/servers/704/renew", data={"csrf_admin": token, "idem_key": renew_key})
+    assert r.status_code == 303 and "idem_renew=" + renew_key in r.headers["location"]
+    page = c.get(r.headers["location"]).text
+    assert "still running" in page and re.search(r'name="idem_key" value="' + renew_key + r'"', page)
+    fake.fail_route[("POST", "/servers/704/plan")] = zb.ZBError(
+        409, "A request with this Idempotency-Key is still running.")
+    r = c.post("/shop/servers/704/plan", data={"csrf_admin": token, "new_plan_id": 3, "idem_key": plan_key})
+    assert r.status_code == 303 and "idem_plan=" + plan_key in r.headers["location"]
+    page = c.get(r.headers["location"]).text
+    assert "still running" in page and re.search(r'name="idem_key" value="' + plan_key + r'"', page)
+    r = c.post("/shop/servers/704/plan", data={"csrf_admin": token, "new_plan_id": 3, "idem_key": plan_key})
+    assert r.status_code == 303 and "ok=" in r.headers["location"]
+    call = [x for x in fake.calls if x[0] == "POST" and x[1] == "/servers/704/plan"][-1]
+    assert call[3] == plan_key and call[2]["newPlanId"] == 3 and call[2]["expectedTotal"] > 0
+
+
+def test_admin_plan_form_is_hidden_when_the_term_has_ended(fake, monkeypatch):
+    fake.servers[703] = {"id": 703, "userId": 42, "name": "deadterm", "status": "running",
+                         "suspended": False, "autoRenew": False, "expiresAt": "2001-01-01T00:00:00Z",
+                         "plan": dict(PLANS[0])}
+    c = admin_client(monkeypatch)
+    page = c.get("/shop/servers/703").text
+    assert "Renew the server first to change its plan." in page
+    assert 'name="new_plan_id"' not in page
+    token = re.search(r'name="csrf_admin" value="([^"]+)"', page).group(1)
+    r = c.post("/shop/servers/703/plan", data={"csrf_admin": token, "new_plan_id": 3,
+                                               "idem_key": "panel-plan-0123456789abcdef01234567"})
+    assert r.status_code == 303 and "error=" in r.headers["location"]
+    assert "term has ended" in c.get(r.headers["location"]).text
+    assert not [x for x in fake.calls if x[0] == "POST" and x[1] == "/servers/703/plan"]
+
+
+def test_shop_dashboard_http_failure_is_a_502(fake, monkeypatch):
+    c = admin_client(monkeypatch)
+    fake.fail_route[("GET", "/me")] = httpx.ConnectTimeout("timeout")
+    r = c.get("/shop")
+    assert r.status_code == 502 and "Zero-Bot did not answer" in r.text
+    fake.fail_route[("GET", "/me")] = zb.ZBError(502, "Bad Gateway")
+    r = c.get("/shop")
+    assert r.status_code == 200 and "Bad Gateway" in r.text
 
 
 def test_a_customer_chooses_cycles_on_the_order_page(fake):

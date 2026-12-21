@@ -13,6 +13,7 @@ may change (daily cap, webhook URL/secret, API keys) is shown as a note.
 """
 
 import logging
+import re
 import secrets
 from contextlib import closing
 
@@ -59,10 +60,18 @@ def _refresh(server_id: int):
         log.warning("refresh of server %s after an admin action failed: %s", server_id, e)
 
 
-def _no_answer():
-    return PlainTextResponse(
-        "Zero-Bot did not answer. Check the server list and your wallet transactions before trying again.",
-        status_code=502)
+def _form_key(given: str, prefix: str) -> str:
+    """The Idempotency-Key this desk already minted (a submitted hidden field
+    or the query string on an error page), or a fresh one. Keeping the same
+    key across retries means the wallet is charged at most once."""
+    given = (given or "").strip()
+    if re.fullmatch(rf"{re.escape(prefix)}-[0-9a-f]{{24}}", given):
+        return given
+    return f"{prefix}-{secrets.token_hex(12)}"
+
+
+_RETRY_MSG = ("Zero-Bot did not answer. Try again — the same request key is kept, "
+              "so your wallet is charged at most once.")
 
 
 # ------------------------------------------------------------------ dashboard
@@ -81,7 +90,7 @@ def dashboard(request: Request):
 # ------------------------------------------------------------------ buy a server
 
 @router.get("/buy", response_class=HTMLResponse)
-def buy_page(request: Request, customer_id: str = ""):
+def buy_page(request: Request, customer_id: str = "", idem_key: str = ""):
     customer_id = customer_id.strip()
     customers, error = [], request.query_params.get("error", "")
     try:
@@ -103,12 +112,14 @@ def buy_page(request: Request, customer_id: str = ""):
     except (zb.ZBError, httpx.HTTPError):
         me = {}
     for p in plans:
-        p["maxCost"] = catalog.buy_cost(p, None)
+        compat = [n for n in nodes if not catalog.compatible_problem(p, None, n)]
+        cost = max(catalog.buy_cost(p, n) for n in compat) if compat else catalog.buy_cost(p, None)
+        p["maxCost"] = catalog.your_price(cost)
     if customer_id and not any(str(c.get("id")) == customer_id for c in customers):
         customers = [{"id": customer_id, "email": "", "username": ""}, *customers]
     return admin_page(request, "shop_buy.html", customers=customers, customer_id=customer_id,
                       plans=plans, eggs=eggs, nodes=nodes, me=me if isinstance(me, dict) else {},
-                      idem_key="panel-buy-" + secrets.token_hex(12),
+                      idem_key=_form_key(idem_key, "panel-buy"),
                       ok=request.query_params.get("ok", ""), error=error)
 
 
@@ -119,32 +130,34 @@ def buy_server(request: Request, csrf_admin: str = Form(""), customer_id: int = 
     go = check_csrf(request, csrf_admin)
     if go:
         return go
+    key = _form_key(idem_key, "panel-buy")
     if not 1 <= cycles <= 100:
-        return back("/shop/buy", error="Cycles must be between 1 and 100.", customer_id=str(customer_id))
+        return back("/shop/buy", error="Cycles must be between 1 and 100.", customer_id=str(customer_id),
+                    idem_key=key)
     try:
         plans, eggs, nodes = catalog.catalog()
     except zb.ZBError as e:
-        return back("/shop/buy", error=e.message, customer_id=str(customer_id))
+        return back("/shop/buy", error=e.message, customer_id=str(customer_id), idem_key=key)
     except httpx.HTTPError:
-        return _no_answer()
+        return back("/shop/buy", error=_RETRY_MSG, customer_id=str(customer_id), idem_key=key)
     plan = next((p for p in plans if p.get("id") == plan_id), None)
     egg = next((e for e in eggs if e.get("id") == egg_id), None)
     node = next((n for n in nodes if n.get("id") == node_id), None)
     if not plan or not egg or not node:
-        return back("/shop/buy", error="No such plan, server type or location.", customer_id=str(customer_id))
+        return back("/shop/buy", error="No such plan, server type or location.", customer_id=str(customer_id),
+                    idem_key=key)
     problem = catalog.compatible_problem(plan, egg, node)
     if problem:
-        return back("/shop/buy", error=problem, customer_id=str(customer_id))
+        return back("/shop/buy", error=problem, customer_id=str(customer_id), idem_key=key)
     cost = catalog.up_to_cent(catalog.buy_cost(plan, node) * cycles)
-    key = idem_key.strip() or ("panel-buy-" + secrets.token_hex(12))
     body = {"name": name.strip()[:60] or "server", "planId": plan_id, "eggId": egg_id, "nodeId": node_id,
             "cycles": cycles, "expectedTotal": cost}
     try:
         row, _ = zb.call("POST", f"/customers/{customer_id}/servers", body, idempotency_key=key)
     except zb.ZBError as e:
-        return back("/shop/buy", error=e.message, customer_id=str(customer_id))
+        return back("/shop/buy", error=e.message, customer_id=str(customer_id), idem_key=key)
     except httpx.HTTPError:
-        return _no_answer()
+        return back("/shop/buy", error=_RETRY_MSG, customer_id=str(customer_id), idem_key=key)
     servers.store_server(row)
     return back(f"/shop/servers/{row['id']}",
                 ok=f"Server bought (id {row['id']}, {plan.get('name') or 'plan'}), charged up to {cost:.2f}.")
@@ -257,7 +270,7 @@ def servers_page(request: Request, before: str = "", q: str = "", customer_id: s
 
 
 @router.get("/servers/{server_id}", response_class=HTMLResponse)
-def server_page(request: Request, server_id: int):
+def server_page(request: Request, server_id: int, idem_renew: str = "", idem_plan: str = ""):
     try:
         row = zb.get(f"/servers/{server_id}")
     except zb.ZBError as e:
@@ -268,20 +281,23 @@ def server_page(request: Request, server_id: int):
         renew_cost = catalog.renew_cost(row)
     except (TypeError, ValueError):
         renew_cost = None
-    plan_options, plan_error = [], ""
+    plan_options, plan_error, plan_note = [], "", ""
     try:
-        plans = catalog.catalog()[0]
+        plans, _, nodes = catalog.catalog()
+        node_store = catalog.store_node_for(row, nodes)
         for p in catalog.plan_change_options(row, plans):
             plan_options.append({"id": p["id"], "name": p.get("name") or "plan",
-                                 "estimate": catalog.plan_change_estimate(row, p)})
+                                 "estimate": catalog.plan_change_estimate(row, p, node_store)})
+        if plan_options and all(o["estimate"] is None for o in plan_options):
+            plan_options, plan_note = [], "Renew the server first to change its plan."
     except zb.ZBError as e:
         plan_error = e.message
     except httpx.HTTPError:
         plan_error = "Zero-Bot did not answer."
     return admin_page(request, "shop_server.html", s=row, renew_cost=renew_cost,
-                      plan_options=plan_options, plan_error=plan_error,
-                      idem_renew="panel-renew-" + secrets.token_hex(12),
-                      idem_plan="panel-plan-" + secrets.token_hex(12),
+                      plan_options=plan_options, plan_error=plan_error, plan_note=plan_note,
+                      idem_renew=_form_key(idem_renew, "panel-renew"),
+                      idem_plan=_form_key(idem_plan, "panel-plan"),
                       ok=request.query_params.get("ok", ""), error=request.query_params.get("error", ""))
 
 
@@ -355,20 +371,20 @@ def renew_server(request: Request, server_id: int, csrf_admin: str = Form(""), i
     go = check_csrf(request, csrf_admin)
     if go:
         return go
+    key = _form_key(idem_key, "panel-renew")
     try:
         row = zb.get(f"/servers/{server_id}")
     except zb.ZBError as e:
-        return back(f"/shop/servers/{server_id}", error=e.message)
+        return back(f"/shop/servers/{server_id}", error=e.message, idem_renew=key)
     except httpx.HTTPError:
-        return _no_answer()
+        return back(f"/shop/servers/{server_id}", error=_RETRY_MSG, idem_renew=key)
     cost = catalog.renew_cost(row)
-    key = idem_key.strip() or ("panel-renew-" + secrets.token_hex(12))
     try:
         zb.call("POST", f"/servers/{server_id}/renew", {"cycles": 1, "expectedTotal": cost}, idempotency_key=key)
     except zb.ZBError as e:
-        return back(f"/shop/servers/{server_id}", error=e.message)
+        return back(f"/shop/servers/{server_id}", error=e.message, idem_renew=key)
     except httpx.HTTPError:
-        return _no_answer()
+        return back(f"/shop/servers/{server_id}", error=_RETRY_MSG, idem_renew=key)
     _refresh(server_id)
     return back(f"/shop/servers/{server_id}", ok=f"Renewed one cycle; charged up to {cost:.2f}.")
 
@@ -379,22 +395,29 @@ def change_server_plan(request: Request, server_id: int, csrf_admin: str = Form(
     go = check_csrf(request, csrf_admin)
     if go:
         return go
+    key = _form_key(idem_key, "panel-plan")
     try:
         row = zb.get(f"/servers/{server_id}")
-        plans = catalog.catalog()[0]
+        plans, _, nodes = catalog.catalog()
     except zb.ZBError as e:
-        return back(f"/shop/servers/{server_id}", error=e.message)
+        return back(f"/shop/servers/{server_id}", error=e.message, idem_plan=key)
     except httpx.HTTPError:
-        return _no_answer()
-    if not any(p.get("id") == new_plan_id for p in catalog.plan_change_options(row, plans)):
-        return back(f"/shop/servers/{server_id}", error="That plan is not available for this server.")
-    key = idem_key.strip() or ("panel-plan-" + secrets.token_hex(12))
+        return back(f"/shop/servers/{server_id}", error=_RETRY_MSG, idem_plan=key)
+    chosen = next((p for p in catalog.plan_change_options(row, plans) if p.get("id") == new_plan_id), None)
+    if not chosen:
+        return back(f"/shop/servers/{server_id}", error="That plan is not available for this server.",
+                    idem_plan=key)
+    estimate = catalog.plan_change_estimate(row, chosen, catalog.store_node_for(row, nodes))
+    if estimate is None:
+        return back(f"/shop/servers/{server_id}",
+                    error="This server's term has ended. Renew it first, then change the plan.", idem_plan=key)
     try:
-        zb.call("POST", f"/servers/{server_id}/plan", {"newPlanId": new_plan_id}, idempotency_key=key)
+        zb.call("POST", f"/servers/{server_id}/plan", {"newPlanId": new_plan_id, "expectedTotal": estimate},
+                idempotency_key=key)
     except zb.ZBError as e:
-        return back(f"/shop/servers/{server_id}", error=e.message)
+        return back(f"/shop/servers/{server_id}", error=e.message, idem_plan=key)
     except httpx.HTTPError:
-        return _no_answer()
+        return back(f"/shop/servers/{server_id}", error=_RETRY_MSG, idem_plan=key)
     _refresh(server_id)
     return back(f"/shop/servers/{server_id}", ok="Plan change done.")
 

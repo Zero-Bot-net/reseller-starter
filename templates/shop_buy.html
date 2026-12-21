@@ -24,7 +24,7 @@
     <input id="name" name="name" required maxlength="60" placeholder="my-bot">
     <label for="plan_id">Plan</label>
     <select id="plan_id" name="plan_id" required>
-      {% for p in plans %}<option value="{{ p.id }}">{{ p.name }} · {{ p.billingCycle }} · max {{ "%.2f"|format(p.maxCost) }}/cycle</option>{% endfor %}
+      {% for p in plans %}<option value="{{ p.id }}">{{ p.name }} · {{ p.billingCycle }} · up to {{ "%.2f"|format(p.maxCost) }}/cycle</option>{% endfor %}
     </select>
     <label for="egg_id">Runs</label>
     <select id="egg_id" name="egg_id" required>

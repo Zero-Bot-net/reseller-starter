@@ -56,6 +56,7 @@
       </select>
       <button>Change plan</button>
       {% elif plan_error %}<span class="muted">{{ plan_error }}</span>
+      {% elif plan_note %}<span class="muted">{{ plan_note }}</span>
       {% else %}<span class="muted">No other plans are available for this server.</span>{% endif %}
     </form>
   </div>
