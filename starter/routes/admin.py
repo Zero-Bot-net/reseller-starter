@@ -5,12 +5,16 @@ so it shows what Zero-Bot has now rather than this site's cache. Actions
 change the customer or server on Zero-Bot, then clean up what this site
 kept locally (sessions, the users row, the cached server row). Renewing and
 plan changes stay with the customer's own server page.
+
+Wallet transactions, webhook deliveries and brand / panel-domain settings
+are read or changed here too; anything only the signed-in Zero-Bot dashboard
+may change (daily cap, webhook URL/secret, API keys) is shown as a note.
 """
 
 import logging
 from contextlib import closing
 
-from fastapi import APIRouter, Depends, Form, Request
+from fastapi import APIRouter, Depends, Form, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
 import zb
@@ -242,3 +246,148 @@ def delete_server(request: Request, server_id: int, csrf_admin: str = Form("")):
         return back(f"/shop/servers/{server_id}", error=e.message)
     servers.remove_server(server_id)
     return back("/shop/servers", ok="Server deleted.")
+
+
+# --------------------------------------------------------------- transactions
+
+@router.get("/transactions", response_class=HTMLResponse)
+def transactions_page(request: Request, before: str = "", type_: str = Query("", alias="type")):
+    params = {"limit": 50}
+    if before:
+        params["before"] = before
+    if type_:
+        params["type"] = type_
+    rows, next_before, error = [], "", request.query_params.get("error", "")
+    try:
+        rows, headers = zb.call("GET", "/transactions", params=params)
+        next_before = headers.get("X-Next-Before") or ""
+    except zb.ZBError as e:
+        error = error or e.message
+    return admin_page(request, "shop_transactions.html", rows=rows, next_before=next_before, before=before,
+                      tx_type=type_, ok=request.query_params.get("ok", ""), error=error)
+
+
+# -------------------------------------------------------------------- webhooks
+
+@router.get("/webhooks", response_class=HTMLResponse)
+def webhooks_page(request: Request, before: str = "", status: str = ""):
+    wh, rows, next_before, error = {}, [], "", request.query_params.get("error", "")
+    try:
+        wh = zb.get("/webhook")
+    except zb.ZBError as e:
+        error = error or e.message
+    params = {"limit": 50}
+    if before:
+        params["before"] = before
+    if status:
+        params["status"] = status
+    try:
+        rows, headers = zb.call("GET", "/webhook/deliveries", params=params)
+        next_before = headers.get("X-Next-Before") or ""
+    except zb.ZBError as e:
+        error = error or e.message
+    return admin_page(request, "shop_webhooks.html", wh=wh, rows=rows, next_before=next_before, before=before,
+                      status=status, ok=request.query_params.get("ok", ""), error=error)
+
+
+@router.post("/webhooks/test")
+def webhook_test(request: Request, csrf_admin: str = Form("")):
+    go = check_csrf(request, csrf_admin)
+    if go:
+        return go
+    try:
+        data, _ = zb.call("POST", "/webhook/test", {})
+    except zb.ZBError as e:
+        return back("/shop/webhooks", error=e.message)
+    return back("/shop/webhooks", ok=(data or {}).get("message") or "Test queued.")
+
+
+@router.post("/webhooks/deliveries/{delivery_id}/retry")
+def retry_delivery(request: Request, delivery_id: int, csrf_admin: str = Form("")):
+    go = check_csrf(request, csrf_admin)
+    if go:
+        return go
+    try:
+        data, _ = zb.call("POST", f"/webhook/deliveries/{delivery_id}/retry", {})
+    except zb.ZBError as e:
+        return back("/shop/webhooks", error=e.message)
+    return back("/shop/webhooks", ok=(data or {}).get("message") or "Queued again.")
+
+
+# -------------------------------------------------------------------- settings
+
+@router.get("/settings", response_class=HTMLResponse)
+def settings_page(request: Request):
+    me, pd, error = {}, {}, request.query_params.get("error", "")
+    try:
+        me = zb.get("/me")
+    except zb.ZBError as e:
+        error = error or e.message
+    try:
+        pd = zb.get("/panel-domain")
+    except zb.ZBError as e:
+        error = error or e.message
+    tenant = (me.get("tenant") or {}) if isinstance(me, dict) else {}
+    return admin_page(request, "shop_settings.html", t=tenant, pd=pd if isinstance(pd, dict) else {},
+                      ok=request.query_params.get("ok", ""), error=error)
+
+
+@router.post("/settings")
+def save_settings(request: Request, csrf_admin: str = Form(""), name: str = Form(""), logo_url: str = Form(""),
+                  accent_color: str = Form(""), support_url: str = Form(""), site_url: str = Form("")):
+    go = check_csrf(request, csrf_admin)
+    if go:
+        return go
+    # Only the brand fields here: dailySpendCap is dashboard-only (403 with a key).
+    body = {"name": name.strip(), "logoUrl": logo_url.strip(), "accentColor": accent_color.strip(),
+            "supportUrl": support_url.strip(), "siteUrl": site_url.strip()}
+    try:
+        zb.call("PATCH", "/me", body)
+    except zb.ZBError as e:
+        return back("/shop/settings", error=e.message)
+    return back("/shop/settings", ok="Saved.")
+
+
+@router.post("/settings/panel-domain")
+def set_panel_domain(request: Request, csrf_admin: str = Form(""), host: str = Form("")):
+    go = check_csrf(request, csrf_admin)
+    if go:
+        return go
+    host = host.strip()
+    try:
+        data, _ = zb.call("PUT", "/panel-domain", {"host": host})
+    except zb.ZBError as e:
+        return back("/shop/settings", error=e.message)
+    ok = f"Panel domain pending verify: {host}"
+    if isinstance(data, dict) and data.get("status"):
+        ok += f" ({data['status']})"
+    return back("/shop/settings", ok=ok)
+
+
+@router.post("/settings/panel-domain/verify")
+def verify_panel_domain(request: Request, csrf_admin: str = Form("")):
+    go = check_csrf(request, csrf_admin)
+    if go:
+        return go
+    try:
+        data, _ = zb.call("POST", "/panel-domain/verify", {})
+    except zb.ZBError as e:
+        return back("/shop/settings", error=e.message)
+    data = data if isinstance(data, dict) else {}
+    ok = f"Verified: {data['host']}" if data.get("host") else "Verified."
+    if data.get("status"):
+        ok += f" ({data['status']})"
+    return back("/shop/settings", ok=ok)
+
+
+@router.post("/settings/panel-domain/remove")
+def remove_panel_domain(request: Request, csrf_admin: str = Form("")):
+    go = check_csrf(request, csrf_admin)
+    if go:
+        return go
+    try:
+        data, _ = zb.call("DELETE", "/panel-domain")
+    except zb.ZBError as e:
+        return back("/shop/settings", error=e.message)
+    msg = data.get("message") if isinstance(data, dict) else ""
+    return back("/shop/settings", ok=msg or "Panel domain removed.")

@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <div class="row"><h1>Transactions</h1></div>
+  {% if ok %}<p class="ok">{{ ok }}</p>{% endif %}
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  <form method="get" action="/shop/transactions" class="row">
+    <input type="text" name="type" value="{{ tx_type }}" placeholder="Type (e.g. purchase_server)" style="flex:1">
+    <button>Filter</button>
+  </form>
+  <p class="muted">These are Zero-Bot's charges to your wallet, for reconciling what you billed your customers.</p>
+  {% if not rows %}<p class="muted">No transactions.</p>{% endif %}
+  {% if rows %}
+  <table>
+    <thead><tr>
+      <th>ID</th><th>Created</th><th>Type</th><th>Amount</th><th>Description</th><th>Reference</th><th>Server</th>
+    </tr></thead>
+    <tbody>
+    {% for t in rows %}
+      <tr>
+        <td>{{ t.id }}</td>
+        <td>{{ (t.createdAt or "")[:19] }}</td>
+        <td>{{ t.type or "" }}</td>
+        <td>{{ "+" if t.direction == "in" else "-" }}{{ "%.2f"|format(t.amount or 0) }}</td>
+        <td>{{ t.description or "" }}</td>
+        <td>{{ t.reference or "" }}</td>
+        <td>{% if t.serverId %}<a href="/shop/servers/{{ t.serverId }}">{{ t.serverId }}</a>{% else %}—{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  <p class="row">
+    {% if before %}<a class="btn" href="/shop/transactions{% if tx_type %}?type={{ tx_type|urlencode }}{% endif %}">Back to first</a>{% endif %}
+    {% if next_before %}<a class="btn" href="/shop/transactions?before={{ next_before|urlencode }}{% if tx_type %}&amp;type={{ tx_type|urlencode }}{% endif %}">Next page</a>{% endif %}
+  </p>
+</div>
+{% endblock %}

@@ -53,6 +53,29 @@ class FakeZB:
                               "allowedTiers": "basic", "siteUrl": "", "supportUrl": "", "accentColor": "#2563eb",
                               "logoUrl": "", "dailySpendCap": 500, "webhookUrl": ""},
                    "credits": 346.67, "spentToday": 10, "customers": 2, "servers": 1, "domains": []}
+        self.transactions = [
+            {"id": 71, "type": "purchase_server", "direction": "out", "amount": 130.0,
+             "description": "Order for customer 2", "reference": "ord-71", "serverId": 501,
+             "createdAt": "2026-11-01T10:00:00Z"},
+            {"id": 70, "type": "renewal", "direction": "out", "amount": 100.0,
+             "description": "Renewal server 500", "reference": "ord-70",
+             "createdAt": "2026-10-30T09:00:00Z"},
+            {"id": 69, "type": "refund", "direction": "in", "amount": 50.0,
+             "description": "Refund order 69", "reference": "ord-69",
+             "createdAt": "2026-10-29T08:00:00Z"}]
+        self.webhook = {"url": "https://shop.example/hooks", "secretSet": True,
+                        "events": ["server.installed", "server.renewed", "server.auto_renew_failed",
+                                   "server.expired", "server.deleted", "server.plan_changed", "server.suspended",
+                                   "server.unsuspended", "ping"]}
+        self.deliveries = [
+            {"id": 81, "type": "server.renewed", "status": "failed", "attempts": 3, "lastStatus": 500,
+             "lastError": "connect timeout", "nextAttemptAt": "2026-11-02T00:00:00Z",
+             "createdAt": "2026-11-01T12:00:00Z", "deliveredAt": None},
+            {"id": 80, "type": "ping", "status": "delivered", "attempts": 1, "lastStatus": 200,
+             "lastError": "", "nextAttemptAt": None, "createdAt": "2026-11-01T11:00:00Z",
+             "deliveredAt": "2026-11-01T11:00:01Z"}]
+        self.panel_domain = {"host": "", "status": "", "checkedAt": None, "cname": "panels.zero-bot.net",
+                             "proofUrl": ""}
 
     def __call__(self, method, path, body=None, idempotency_key=None, params=None):
         self.calls.append((method, path, body, idempotency_key, params))
@@ -181,6 +204,62 @@ class FakeZB:
             return rows, headers
         if (method, path) == ("GET", "/me"):
             return self.me, {}
+        if (method, path) == ("PATCH", "/me"):
+            self.me["tenant"].update(body or {})
+            return self.me["tenant"], {}
+        if (method, path) == ("GET", "/transactions"):
+            params = params or {}
+            rows = list(self.transactions)
+            if params.get("type"):
+                rows = [r for r in rows if r.get("type") == params["type"]]
+            if params.get("before"):
+                rows = [r for r in rows if r["id"] < int(params["before"])]
+            headers = {}
+            limit = int(params.get("limit") or 100)
+            if len(rows) > limit:
+                rows = rows[:limit]
+                headers["X-Next-Before"] = str(rows[-1]["id"])
+            return rows, headers
+        if (method, path) == ("GET", "/webhook"):
+            return self.webhook, {}
+        if (method, path) == ("POST", "/webhook/test"):
+            if not self.webhook.get("url"):
+                raise zb.ZBError(409, "Set a webhook first.")
+            return {"id": 90, "message": "Test queued"}, {}
+        if (method, path) == ("GET", "/webhook/deliveries"):
+            params = params or {}
+            rows = list(self.deliveries)
+            if params.get("status"):
+                rows = [r for r in rows if r.get("status") == params["status"]]
+            if params.get("before"):
+                rows = [r for r in rows if r["id"] < int(params["before"])]
+            headers = {}
+            limit = int(params.get("limit") or 100)
+            if len(rows) > limit:
+                rows = rows[:limit]
+                headers["X-Next-Before"] = str(rows[-1]["id"])
+            return rows, headers
+        if method == "POST" and path.startswith("/webhook/deliveries/") and path.endswith("/retry"):
+            did = int(path.split("/")[3])
+            row = next((d for d in self.deliveries if d["id"] == did), None)
+            if not row:
+                raise zb.ZBError(404, "Delivery not found")
+            return {"message": "Queued again"}, {}
+        if (method, path) == ("GET", "/panel-domain"):
+            return dict(self.panel_domain), {}
+        if (method, path) == ("PUT", "/panel-domain"):
+            host = (body or {}).get("host", "")
+            self.panel_domain.update({"host": host, "status": "pending" if host else "", "checkedAt": None,
+                                      "proofUrl": f"https://{host}/.well-known/zero-bot-panel" if host else ""})
+            return dict(self.panel_domain), {}
+        if (method, path) == ("POST", "/panel-domain/verify"):
+            if not self.panel_domain.get("host"):
+                raise zb.ZBError(400, "Set a panel domain first.")
+            self.panel_domain.update({"status": "active", "checkedAt": "2026-11-02T03:00:00Z", "proofUrl": ""})
+            return dict(self.panel_domain), {}
+        if (method, path) == ("DELETE", "/panel-domain"):
+            self.panel_domain.update({"host": "", "status": "", "checkedAt": None, "proofUrl": ""})
+            return {"message": "Panel domain removed"}, {}
         if (method, path) == ("GET", "/plans"):
             return {"data": [dict(p) for p in PLANS]}, {}
         if (method, path) in (("GET", "/eggs"), ("GET", "/nodes")):
@@ -987,3 +1066,131 @@ def test_shop_server_page_404(fake, monkeypatch):
     c = admin_client(monkeypatch)
     r = c.get("/shop/servers/999")
     assert r.status_code == 404 and r.text == "Server not found."
+
+
+def test_shop_transactions_lists_and_filters(fake, monkeypatch):
+    c = admin_client(monkeypatch)
+    page = c.get("/shop/transactions")
+    assert page.status_code == 200
+    body = page.text
+    for want in ("purchase_server", "renewal", "refund", "-130.00", "+50.00", "Order for customer 2",
+                 "Renewal server 500", "ord-71", 'href="/shop/servers/501"', "reconciling what you billed",
+                 'href="/shop/webhooks"', 'href="/shop/settings"'):
+        assert want in body, want
+    call = [x for x in fake.calls if x[0] == "GET" and x[1] == "/transactions"][-1]
+    assert call[4] == {"limit": 50}
+    page = c.get("/shop/transactions", params={"type": "purchase_server"})
+    assert page.status_code == 200 and "Order for customer 2" in page.text and "ord-70" not in page.text
+    call = [x for x in fake.calls if x[0] == "GET" and x[1] == "/transactions"][-1]
+    assert call[4] == {"limit": 50, "type": "purchase_server"}
+    fake.fail_route[("GET", "/transactions")] = zb.ZBError(502, "Bad Gateway")
+    page = c.get("/shop/transactions")
+    assert page.status_code == 200 and "Bad Gateway" in page.text
+
+
+def test_shop_webhooks_page_test_retry_and_filter(fake, monkeypatch):
+    c = admin_client(monkeypatch)
+    page = c.get("/shop/webhooks")
+    assert page.status_code == 200
+    body = page.text
+    for want in ("https://shop.example/hooks", "server.installed", "server.auto_renew_failed", "ping",
+                 "connect timeout", "delivered", "failed", "Send again", 'action="/shop/webhooks/test"',
+                 "/shop/webhooks/deliveries/81/retry", "changed in the Zero-Bot dashboard"):
+        assert want in body, want
+    assert "/shop/webhooks/deliveries/80/retry" not in body
+    call = [x for x in fake.calls if x[0] == "GET" and x[1] == "/webhook/deliveries"][-1]
+    assert call[4] == {"limit": 50}
+    token = re.search(r'name="csrf_admin" value="([^"]+)"', body).group(1)
+    # CSRF is enforced on the admin POSTs too.
+    r = c.post("/shop/webhooks/test", data={"csrf_admin": "wrong"})
+    assert r.status_code == 403
+    assert not [x for x in fake.calls if x[1] == "/webhook/test"]
+    r = c.post("/shop/webhooks/test", data={"csrf_admin": token})
+    assert r.status_code == 303 and r.headers["location"].startswith("/shop/webhooks?ok=")
+    call = [x for x in fake.calls if x[1] == "/webhook/test"][-1]
+    assert call[0] == "POST" and call[2] == {}
+    assert "Test queued" in c.get(r.headers["location"]).text
+    r = c.post("/shop/webhooks/deliveries/81/retry", data={"csrf_admin": token})
+    assert r.status_code == 303 and r.headers["location"].startswith("/shop/webhooks?ok=")
+    call = [x for x in fake.calls if x[1] == "/webhook/deliveries/81/retry"][-1]
+    assert call[0] == "POST" and call[2] == {}
+    assert "Queued again" in c.get(r.headers["location"]).text
+    # API refusals come back as error=
+    fake.fail_next_with = zb.ZBError(409, "Set a webhook first.")
+    r = c.post("/shop/webhooks/test", data={"csrf_admin": token})
+    assert "error=" in r.headers["location"]
+    assert "Set a webhook first." in c.get(r.headers["location"]).text
+    # status filter is sent and applied
+    page = c.get("/shop/webhooks", params={"status": "delivered"})
+    call = [x for x in fake.calls if x[0] == "GET" and x[1] == "/webhook/deliveries"][-1]
+    assert call[4] == {"limit": 50, "status": "delivered"}
+    assert "connect timeout" not in page.text and "Send again" not in page.text
+    # a failing webhook page shows the error in-page
+    fake.fail_route[("GET", "/webhook")] = zb.ZBError(502, "Bad Gateway")
+    page = c.get("/shop/webhooks")
+    assert page.status_code == 200 and "Bad Gateway" in page.text
+
+
+def test_shop_settings_brand_and_panel_domain(fake, monkeypatch):
+    fake.me["tenant"].update({"name": "E2E Brand", "logoUrl": "https://cdn.example/logo.png",
+                              "accentColor": "#112233", "supportUrl": "https://support.example",
+                              "siteUrl": "https://shop.example"})
+    c = admin_client(monkeypatch)
+    page = c.get("/shop/settings")
+    assert page.status_code == 200
+    body = page.text
+    for want in ('value="E2E Brand"', 'value="https://cdn.example/logo.png"', 'value="#112233"',
+                 'value="https://support.example"', 'value="https://shop.example"', "daily spending cap",
+                 "No panel domain set.", "panels.zero-bot.net", 'action="/shop/settings/panel-domain"',
+                 "/.well-known/zero-bot-panel", 'href="/shop/transactions"'):
+        assert want in body, want
+    assert 'action="/shop/settings/panel-domain/verify"' not in body
+    token = re.search(r'name="csrf_admin" value="([^"]+)"', body).group(1)
+    # CSRF refused without the token
+    assert c.post("/shop/settings", data={"name": "Nope"}).status_code == 403
+    assert not [x for x in fake.calls if x[0] == "PATCH" and x[1] == "/me"]
+    # Save brand: the expected PATCH body (fields trimmed)
+    r = c.post("/shop/settings", data={"csrf_admin": token, "name": " New Name ",
+                                       "logo_url": "https://cdn.example/new.png", "accent_color": "#abcdef",
+                                       "support_url": "https://help.example", "site_url": "https://new.example"})
+    assert r.status_code == 303 and r.headers["location"].startswith("/shop/settings?ok=")
+    call = [x for x in fake.calls if x[0] == "PATCH" and x[1] == "/me"][-1]
+    assert call[2] == {"name": "New Name", "logoUrl": "https://cdn.example/new.png", "accentColor": "#abcdef",
+                       "supportUrl": "https://help.example", "siteUrl": "https://new.example"}
+    assert fake.me["tenant"]["name"] == "New Name"
+    page = c.get(r.headers["location"]).text
+    assert "Saved." in page and 'value="New Name"' in page
+    # A refused save shows Zero-Bot's message
+    fake.fail_route[("PATCH", "/me")] = zb.ZBError(400, "accentColor must be #rrggbb")
+    r = c.post("/shop/settings", data={"csrf_admin": token, "name": "X", "logo_url": "", "accent_color": "red",
+                                       "support_url": "", "site_url": ""})
+    assert "error=" in r.headers["location"]
+    page = c.get(r.headers["location"]).text
+    assert 'class="error"' in page and "accentColor must be #rrggbb" in page
+    # Set panel domain: host is stripped; page shows pending + verify/remove
+    r = c.post("/shop/settings/panel-domain", data={"csrf_admin": token, "host": " panel.example.com "})
+    assert r.status_code == 303 and "ok=" in r.headers["location"]
+    call = [x for x in fake.calls if x[0] == "PUT" and x[1] == "/panel-domain"][-1]
+    assert call[2] == {"host": "panel.example.com"}
+    page = c.get(r.headers["location"]).text
+    assert "Panel domain pending verify: panel.example.com" in page
+    assert 'value="panel.example.com"' in page and "pending" in page
+    assert 'action="/shop/settings/panel-domain/verify"' in page
+    assert 'action="/shop/settings/panel-domain/remove"' in page
+    # Verify error comes back as error=
+    fake.fail_route[("POST", "/panel-domain/verify")] = zb.ZBError(400, "The host does not answer yet.")
+    r = c.post("/shop/settings/panel-domain/verify", data={"csrf_admin": token})
+    assert "error=" in r.headers["location"] and "does not answer yet" in c.get(r.headers["location"]).text
+    # Verify ok
+    r = c.post("/shop/settings/panel-domain/verify", data={"csrf_admin": token})
+    assert r.status_code == 303 and "ok=" in r.headers["location"]
+    call = [x for x in fake.calls if x[0] == "POST" and x[1] == "/panel-domain/verify"][-1]
+    assert call[2] == {}
+    page = c.get(r.headers["location"]).text
+    assert "Verified: panel.example.com" in page and "active" in page
+    # Remove
+    r = c.post("/shop/settings/panel-domain/remove", data={"csrf_admin": token})
+    assert r.status_code == 303 and "ok=" in r.headers["location"]
+    assert ("DELETE", "/panel-domain") in [x[:2] for x in fake.calls]
+    page = c.get(r.headers["location"]).text
+    assert "Panel domain removed" in page and "No panel domain set." in page

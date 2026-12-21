@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <div class="row"><h1>Settings</h1></div>
+  {% if ok %}<p class="ok">{{ ok }}</p>{% endif %}
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  {% if not t %}<p class="muted">Could not load the tenant from Zero-Bot.</p>{% endif %}
+  <h2>Brand</h2>
+  <form method="post" action="/shop/settings">
+    <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}">
+    <label for="name">Shop name</label>
+    <input id="name" name="name" value="{{ t.name or '' }}" required>
+    <label for="logo_url">Logo URL</label>
+    <input id="logo_url" name="logo_url" value="{{ t.logoUrl or '' }}" placeholder="https://...">
+    <label for="accent_color">Accent colour</label>
+    <input id="accent_color" name="accent_color" value="{{ t.accentColor or '' }}" placeholder="#rrggbb">
+    <label for="support_url">Support URL</label>
+    <input id="support_url" name="support_url" value="{{ t.supportUrl or '' }}" placeholder="https://...">
+    <label for="site_url">Site URL</label>
+    <input id="site_url" name="site_url" value="{{ t.siteUrl or '' }}" placeholder="https://...">
+    <p><button>Save brand</button></p>
+  </form>
+  <p class="muted">The daily spending cap is changed in the Zero-Bot dashboard, not here. URLs are empty or https://; the accent colour is empty or #rrggbb.</p>
+</div>
+
+<div class="card">
+  <h2>Panel domain</h2>
+  {% if pd.host %}
+  <ul class="list">
+    <li>Host: <code>{{ pd.host }}</code></li>
+    <li>Status: {{ pd.status or "unknown" }}</li>
+    {% if pd.checkedAt %}<li>Checked: {{ pd.checkedAt }}</li>{% endif %}
+    {% if pd.cname %}<li>CNAME: <code>{{ pd.cname }}</code></li>{% endif %}
+    {% if pd.proofUrl %}<li>Proof: <a href="{{ pd.proofUrl }}" target="_blank" rel="noopener">{{ pd.proofUrl }}</a></li>{% endif %}
+  </ul>
+  {% else %}
+  <p class="muted">No panel domain set.</p>
+  {% endif %}
+  <p class="muted">Point the host's proxied DNS A/CNAME at the panel (per the CNAME{% if pd.cname %} <code>{{ pd.cname }}</code>{% endif %} / Zero-Bot's docs) so <code>https://&lt;host&gt;/.well-known/zero-bot-panel</code> answers, then Verify.</p>
+  <form method="post" action="/shop/settings/panel-domain" class="row">
+    <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}">
+    <input type="text" name="host" value="{{ pd.host or '' }}" placeholder="panel.example.com" style="flex:1">
+    <button>Set panel domain</button>
+  </form>
+  {% if pd.host %}
+  <div class="row" style="margin-top:12px">
+    <form method="post" action="/shop/settings/panel-domain/verify">
+      <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}"><button>Verify</button>
+    </form>
+    <form method="post" action="/shop/settings/panel-domain/remove" onsubmit="return confirm('Remove this panel domain?')">
+      <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}"><button>Remove</button>
+    </form>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <div class="row"><h1>Webhooks</h1></div>
+  {% if ok %}<p class="ok">{{ ok }}</p>{% endif %}
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  <ul class="list">
+    <li>URL: {% if wh.url %}<code>{{ wh.url }}</code>{% else %}<span class="muted">not set</span>{% endif %}</li>
+    <li>Secret: {% if wh.secretSet %}set{% else %}<span class="muted">not set</span>{% endif %}</li>
+    {% if wh.events %}<li>Events: {% for e in wh.events %}<code>{{ e }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</li>{% endif %}
+  </ul>
+  <p class="muted">The webhook URL and its secret are changed in the Zero-Bot dashboard, signed in; an API key cannot change them.</p>
+  <form method="post" action="/shop/webhooks/test">
+    <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}">
+    <button>Send test</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>Deliveries</h2>
+  <form method="get" action="/shop/webhooks" class="row">
+    <select name="status">
+      <option value=""{% if not status %} selected{% endif %}>All statuses</option>
+      {% for st in ("pending", "delivered", "failed") %}
+      <option value="{{ st }}"{% if status == st %} selected{% endif %}>{{ st }}</option>
+      {% endfor %}
+    </select>
+    <button>Filter</button>
+  </form>
+  {% if not rows %}<p class="muted">No deliveries.</p>{% endif %}
+  {% if rows %}
+  <table>
+    <thead><tr>
+      <th>ID</th><th>Type</th><th>Status</th><th>Attempts</th><th>Last status</th><th>Last error</th>
+      <th>Next attempt</th><th>Created</th><th>Delivered</th><th></th>
+    </tr></thead>
+    <tbody>
+    {% for d in rows %}
+      <tr>
+        <td>{{ d.id }}</td>
+        <td>{{ d.type or "" }}</td>
+        <td>{{ d.status or "" }}</td>
+        <td>{{ d.attempts if d.attempts is defined and d.attempts is not none else "" }}</td>
+        <td>{{ d.lastStatus if d.lastStatus is defined and d.lastStatus is not none else "" }}</td>
+        <td>{{ d.lastError or "" }}</td>
+        <td>{{ (d.nextAttemptAt or "")[:19] }}</td>
+        <td>{{ (d.createdAt or "")[:19] }}</td>
+        <td>{{ (d.deliveredAt or "")[:19] }}</td>
+        <td>
+          {% if d.status in ("pending", "failed") %}
+          <form method="post" action="/shop/webhooks/deliveries/{{ d.id }}/retry">
+            <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}"><button class="small">Send again</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  <p class="row">
+    {% if before %}<a class="btn" href="/shop/webhooks{% if status %}?status={{ status|urlencode }}{% endif %}">Back to first</a>{% endif %}
+    {% if next_before %}<a class="btn" href="/shop/webhooks?before={{ next_before|urlencode }}{% if status %}&amp;status={{ status|urlencode }}{% endif %}">Next page</a>{% endif %}
+  </p>
+</div>
+{% endblock %}
