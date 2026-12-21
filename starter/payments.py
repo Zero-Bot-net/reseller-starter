@@ -33,6 +33,7 @@ TIMEOUT = 15.0
 # PayStation's status codes.
 CODE_OK = "200"
 CODE_NOT_FOUND = "2001"
+CODE_DUPLICATE = "1008"
 
 # PayStation insists on a phone number; this is the one Zero-Bot's own
 # billing app sends when it has none.
@@ -41,6 +42,10 @@ PLACEHOLDER_PHONE = "01700000000"
 
 class PayStationError(Exception):
     """PayStation did not answer, or answered something unusable."""
+
+    def __init__(self, message: str, code: str = ""):
+        super().__init__(message)
+        self.code = code
 
 
 def enabled() -> bool:
@@ -148,8 +153,12 @@ def initiate(oid: int, price: float, ref: str, user) -> str:
     _status, body = _send("/initiate-payment", data=form)
     code = _flex(body.get("status_code"))
     url = body.get("payment_url") or ""
+    if code == CODE_DUPLICATE:
+        # This order's invoice number already exists at PayStation: the
+        # customer opened the checkout before. Do not start a second one.
+        raise PayStationError("this order already has an open PayStation checkout", code="duplicate")
     if code != CODE_OK or not url:
-        raise PayStationError(body.get("message") or f"status {code or 'none'}")
+        raise PayStationError(body.get("message") or f"status {code or 'none'}", code=code)
     u = urlparse(url)
     if u.scheme != "https":
         raise PayStationError("payment_url is not an https URL")

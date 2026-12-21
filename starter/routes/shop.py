@@ -263,6 +263,10 @@ def pay(request: Request, oid: int, csrf: str = Form(...)):
     try:
         url = payments.initiate(oid, float(o["price"]), ref, user)
     except payments.PayStationError as e:
+        if e.code == "duplicate":
+            return RedirectResponse(f"/orders/{oid}?" + urlencode(
+                {"error": "A PayStation checkout for this order is already open. Pay there, then press Check payment."}),
+                status_code=303)
         log.warning("order %s: paystation initiate: %s", oid, e)
         return RedirectResponse(f"/orders/{oid}?" + urlencode(
             {"error": "The payment gateway did not answer. Try again in a moment."}), status_code=303)

@@ -2065,3 +2065,18 @@ def test_paystation_amount_format_and_status_words():
                       ("Failed", "failed"), ("fail", "failed"), ("cancelled", "cancelled"), ("Canceled", "cancelled"),
                       ("refund", "refunded"), ("weird", "unknown"), ("", "unknown")]:
         assert payments.normalize_status(raw) == want, raw
+
+
+def test_paystation_duplicate_checkout_keeps_the_reference_and_points_to_check_payment(fake, paystation):
+    c, csrf, oid = _order_for_payment(fake, "psdup@example.com")
+    c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    ref = [x for x in paystation["calls"] if x[0] == "/initiate-payment"][0][1]["invoice_number"]
+    paystation["init"] = ("1008", None)  # PayStation: Duplicate invoice number
+    r = c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    assert r.status_code == 303 and "already open" in c.get(r.headers["location"]).text
+    page = c.get(f"/orders/{oid}").text
+    assert ref in page and "Check payment" in page and "already open" in page
+    inits = [x for x in paystation["calls"] if x[0] == "/initiate-payment"]
+    assert len(inits) == 2 and inits[1][1]["invoice_number"] == ref
+    with starter.closing(starter.db()) as d:
+        assert d.execute("SELECT status FROM orders WHERE id = ?", (oid,)).fetchone()[0] == "unpaid"
