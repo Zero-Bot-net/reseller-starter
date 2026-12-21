@@ -1509,3 +1509,40 @@ def test_compatible_problem_reports_the_api_messages_and_tolerates_missing_field
     # Missing fields are compatible, not a crash.
     assert catalog.compatible_problem({}, {}, {}) == ""
     assert catalog.compatible_problem(plan, {}, {}) == ""
+
+
+def test_an_order_refuses_an_egg_or_node_that_does_not_match_the_plan(fake):
+    c = signed_in("compat@example.com")
+    csrf = csrf_of(c)
+    fake.eggs.append({"id": 2, "name": "other-panel", "panelId": 2})
+    r = c.post("/order", data={"csrf": csrf, "name": "bot", "plan_id": 1, "egg_id": 2, "node_id": 1})
+    assert r.status_code == 400 and r.text == "That server type is not available for this plan."
+    fake.nodes.append({"id": 2, "name": "other-panel", "panelId": 2, "tier": "basic", "sellable": True})
+    r = c.post("/order", data={"csrf": csrf, "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 2})
+    assert r.status_code == 400 and r.text == "The selected location does not match the plan's cluster type."
+    # With every tier allowed the premium node reaches the shop and is refused.
+    fake.me["tenant"]["allowedTiers"] = ""
+    fake.nodes.append({"id": 3, "name": "prem", "panelId": 1, "tier": "premium", "sellable": True})
+    r = c.post("/order", data={"csrf": csrf, "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 3})
+    assert r.status_code == 400 and r.text == "The selected location does not offer this plan's tier."
+    assert not [x for x in fake.calls if x[0] == "POST" and x[1].endswith("/servers")]
+    with starter.closing(starter.db()) as d:
+        assert not d.execute("SELECT 1 FROM orders WHERE user_id = (SELECT id FROM users WHERE email = ?)",
+                             ("compat@example.com",)).fetchone()
+
+
+def test_shop_buy_refuses_an_incompatible_egg_or_node(fake, monkeypatch):
+    cid = _admin_customer(fake, "incompat@example.com")
+    c = admin_client(monkeypatch)
+    token = re.search(r'name="csrf_admin" value="([^"]+)"', c.get("/shop/buy").text).group(1)
+    fake.eggs.append({"id": 2, "name": "other-panel", "panelId": 2})
+    fake.nodes.append({"id": 2, "name": "elsewhere", "panelId": 2, "tier": "basic", "sellable": True})
+    base = {"csrf_admin": token, "customer_id": cid, "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 1,
+            "cycles": 1, "idem_key": "panel-buy-incompat"}
+    r = c.post("/shop/buy", data={**base, "egg_id": 2})
+    assert r.status_code == 303 and "error=" in r.headers["location"]
+    assert "That server type is not available for this plan." in c.get(r.headers["location"]).text
+    r = c.post("/shop/buy", data={**base, "node_id": 2})
+    assert r.status_code == 303 and "error=" in r.headers["location"]
+    assert "does not match the plan" in c.get(r.headers["location"]).text
+    assert not [x for x in fake.calls if x[0] == "POST" and x[1].endswith("/servers")]

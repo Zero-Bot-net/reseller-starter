@@ -132,6 +132,9 @@ def buy_server(request: Request, csrf_admin: str = Form(""), customer_id: int = 
     node = next((n for n in nodes if n.get("id") == node_id), None)
     if not plan or not egg or not node:
         return back("/shop/buy", error="No such plan, server type or location.", customer_id=str(customer_id))
+    problem = catalog.compatible_problem(plan, egg, node)
+    if problem:
+        return back("/shop/buy", error=problem, customer_id=str(customer_id))
     cost = catalog.up_to_cent(catalog.buy_cost(plan, node) * cycles)
     key = idem_key.strip() or ("panel-buy-" + secrets.token_hex(12))
     body = {"name": name.strip()[:60] or "server", "planId": plan_id, "eggId": egg_id, "nodeId": node_id,

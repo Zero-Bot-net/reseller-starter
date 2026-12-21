@@ -62,11 +62,15 @@ def order(request: Request, csrf: str = Form(...), name: str = Form(...), plan_i
     user, go = web.need_user(request, csrf)
     if go:
         return go
-    plans, _, nodes = catalog.catalog()
+    plans, eggs, nodes = catalog.catalog()
     plan = next((p for p in plans if p["id"] == plan_id), None)
+    egg = next((e for e in eggs if e["id"] == egg_id), None)
     node = next((n for n in nodes if n["id"] == node_id), None)
-    if not plan or not node:
-        return PlainTextResponse("No such plan or location.", status_code=400)
+    if not plan or not egg or not node:
+        return PlainTextResponse("No such plan, server type or location.", status_code=400)
+    problem = catalog.compatible_problem(plan, egg, node)
+    if problem:
+        return PlainTextResponse(problem, status_code=400)
     cost = catalog.buy_cost(plan, node)
     body = {"name": name.strip()[:60] or "server", "planId": plan_id, "eggId": egg_id, "nodeId": node_id, "cycles": 1,
             "expectedTotal": cost}
