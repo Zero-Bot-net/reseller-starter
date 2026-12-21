@@ -36,6 +36,12 @@ Keep these when you change it:
 
 - **Payments.** `pay_stub` in `starter/orders.py` only pretends, and only with `STUB_PAYMENTS=1`. Mark an order paid from your
   provider's own confirmation (its webhook or a verified callback), never from what the customer's browser says.
+  A working **PayStation** example is included (`starter/payments.py`, off until configured): set
+  `PAYSTATION_MERCHANT_ID`, `PAYSTATION_PASSWORD` and `SITE_URL`, and the Pay button starts a PayStation hosted
+  checkout for the order's price. The customer's return (`/payments/paystation/callback`), PayStation's IPN
+  (`/payments/paystation/ipn`) and the Check payment button all ask PayStation's status API over HTTPS and settle the
+  order once, only for a verified `success` answer of at least the order's price; a short payment is refused and an
+  unknown answer is never paid. Replace it with your own provider if you use another gateway.
 - **Prices.** `MARKUP` (30% by default), `buy_cost`, `renew_cost`. The markup is on the most Zero-Bot can charge your
   wallet, not on the list price: the dearest location's price (`priceTo`), the node's surcharge, and a server's own
   renewal cost (`renewalCost`).
@@ -84,6 +90,10 @@ For real use, put it behind https (nginx, Caddy). Then, in the Zero-Bot dashboar
 | `SHOP_ADMIN_PASSWORD` | its password; empty leaves `/shop` off (404) | empty |
 | `DB_PATH` | the SQLite file | `starter.db` |
 | `STUB_PAYMENTS` | `1`: the Pay button marks an order paid. For trying it out only | `0` |
+| `PAYSTATION_MERCHANT_ID` | PayStation merchant id (enables the PayStation checkout with the next two) | empty |
+| `PAYSTATION_PASSWORD` | PayStation merchant password; never reaches a page or a log | empty |
+| `PAYSTATION_SANDBOX` | `1`: talk to PayStation's sandbox host | `0` |
+| `SITE_URL` | this site's public origin, e.g. `https://shop.example.com`; PayStation returns to `<SITE_URL>/payments/paystation/callback` | empty |
 | `SYNC_MINUTES` | how often the full sync runs | `10` |
 | `SYNC` | `0` turns the background sync off (the tests use this) | `1` |
 | `COOKIE_SECURE` | `0` only for plain-http local testing | `1` |
@@ -162,7 +172,10 @@ panel-domain set/verify/remove call the API and show its refusals back; a custom
 unexpected Zero-Bot failure answers 502 with its message instead of a traceback. Admin charging forms keep their
 Idempotency-Key across errors and a retry; non-ASCII Basic auth is a 401; a customer picks cycles on `/order`;
 signup adopts only pending customers its own signup made; the server page hides the plan form without a live term
-and does not leak `renewalCost`.
+and does not leak `renewalCost`. The PayStation example is tested against a fake gateway: the checkout is started
+with the order's price and one reference reused on retries; the callback, IPN and Check payment settle only on a
+verified `success` of at least the price, once; a short payment and an unknown invoice settle nothing; an unreachable
+status API answers 503 to the IPN; no provider means "Payments are not set up yet."
 
 ## Files
 
@@ -178,6 +191,8 @@ starter/admin.py      the shop admin desk's Basic auth and CSRF helpers
 starter/catalog.py    catalog, pricing and markup
 starter/servers.py    the cached servers
 starter/orders.py     orders, payment stub, fulfilment and retries
+starter/payments.py   optional PayStation checkout, status check and settlement
+starter/routes/payments.py  PayStation callback and IPN
 starter/sync.py       the periodic full sync
 starter/routes/       one module per feature:
   auth.py             signup, login, logout
