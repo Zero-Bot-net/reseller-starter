@@ -22,11 +22,45 @@ CYCLE_ALIASES = {"3months": "quarterly", "3month": "quarterly", "6months": "semi
 
 
 def catalog():
-    """What this shop sells: the plans of the tiers it may sell, and where."""
+    """What this shop sells: the server plans of the tiers it may sell, the
+    server types to run on them and the locations that can sell them. App
+    plans (planType other than server) are not servers this shop sells; a
+    node that cannot sell (sellable False, or in maintenance) and one of a
+    tier this shop may not sell are left out."""
     me = zb.get("/me")
     allowed = {t.strip() for t in (me["tenant"].get("allowedTiers") or "").split(",") if t.strip()}
-    plans = [p for p in zb.get("/plans").get("data", []) if not allowed or p.get("tier") in allowed]
-    return plans, zb.get("/eggs").get("data", []), zb.get("/nodes").get("data", [])
+    allowed_lower = {t.lower() for t in allowed}
+    plans = [p for p in zb.get("/plans").get("data", [])
+             if (p.get("planType") or "server") == "server" and (not allowed or p.get("tier") in allowed)]
+    nodes = []
+    for n in zb.get("/nodes").get("data", []):
+        if n.get("sellable") is False or n.get("maintenance") is True:
+            continue
+        tier = str(n.get("tier") or "").strip().lower()
+        if allowed and tier and tier not in allowed_lower:
+            continue
+        nodes.append(n)
+    return plans, zb.get("/eggs").get("data", []), nodes
+
+
+def compatible_problem(plan: dict, egg: dict | None, node: dict | None) -> str:
+    """Why Zero-Bot would refuse this plan, server type and location, in the
+    API's own words; "" when they go together. A field either side does not
+    have (an older API, a fake) is treated as compatible."""
+    if egg is not None and plan.get("panelId") is not None and egg.get("panelId") is not None \
+            and plan["panelId"] != egg["panelId"]:
+        return "That server type is not available for this plan."
+    if node is not None:
+        if plan.get("panelId") is not None and node.get("panelId") is not None \
+                and plan["panelId"] != node["panelId"]:
+            return "The selected location does not match the plan's cluster type."
+        if node.get("sellable") is False:
+            return "This location is not available for new servers right now."
+        plan_tier = str(plan.get("tier") or "").strip().lower()
+        node_tier = str(node.get("tier") or "").strip().lower()
+        if plan_tier and node_tier and plan_tier != node_tier:
+            return "The selected location does not offer this plan's tier."
+    return ""
 
 
 def cycle_days(cycle: str) -> int:

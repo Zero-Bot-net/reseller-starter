@@ -47,6 +47,8 @@ class FakeZB:
         self.fail_route = {}
         self.servers = {}
         self.customers = []
+        self.eggs = [{"id": 1, "name": "python3", "panelId": 1}]
+        self.nodes = [{"id": 1, "name": "x", "panelId": 1, "tier": "basic", "sellable": True, "addedCost": 0}]
         # allowedTiers stays "basic" so signup/catalog tests keep their tier
         # filter; the dashboard test raises it to check both tiers render.
         self.me = {"tenant": {"id": 4, "name": "E2E Reseller", "prefix": "rese2e", "status": "active",
@@ -272,8 +274,10 @@ class FakeZB:
             return {"message": "Panel domain removed"}, {}
         if (method, path) == ("GET", "/plans"):
             return {"data": [dict(p) for p in PLANS]}, {}
-        if (method, path) in (("GET", "/eggs"), ("GET", "/nodes")):
-            return {"data": [{"id": 1, "name": "x"}]}, {}
+        if (method, path) == ("GET", "/eggs"):
+            return {"data": [dict(e) for e in self.eggs]}, {}
+        if (method, path) == ("GET", "/nodes"):
+            return {"data": [dict(n) for n in self.nodes]}, {}
         raise AssertionError(f"unexpected {method} {path}")
 
 
@@ -1465,3 +1469,43 @@ def test_shop_server_change_plan_from_admin_desk(fake, monkeypatch):
     r = c.post("/shop/servers/702/plan", data={"csrf_admin": token, "new_plan_id": 3, "idem_key": key})
     assert r.status_code == 303 and "error=" in r.headers["location"]
     assert "This server is suspended." in c.get(r.headers["location"]).text
+
+
+# ------------------------------------------------- customer buy flow gaps and fixes
+
+def test_the_catalog_keeps_only_server_plans_and_sellable_nodes(fake, monkeypatch):
+    plans, eggs, nodes = catalog.catalog()
+    assert [p["id"] for p in plans] == [1, 3, 4]  # no app plan (5), no premium (2)
+    assert [n["id"] for n in nodes] == [1] and eggs
+    c = signed_in("catfilter@example.com")
+    page = c.get("/order").text
+    assert '<option value="1">' in page and '<option value="5">' not in page
+    admin = admin_client(monkeypatch)
+    page = admin.get("/shop/buy").text
+    assert '<option value="1">' in page and '<option value="5">' not in page
+    # A node's surcharge is shown and an unsellable node is left out.
+    fake.nodes = [{"id": 1, "name": "x", "panelId": 1, "tier": "basic", "sellable": True, "addedCost": 10},
+                  {"id": 2, "name": "gone", "panelId": 1, "tier": "basic", "sellable": False, "addedCost": 0}]
+    page = c.get("/order").text
+    assert "+10.00/month" in page and "gone" not in page
+    assert "Final price for your chosen location and server type is shown on the payment page" in page
+    # A node of a tier this shop may not sell is left out too.
+    fake.nodes = [{"id": 1, "name": "x", "panelId": 1, "tier": "basic", "sellable": True},
+                  {"id": 3, "name": "prem", "panelId": 1, "tier": "premium", "sellable": True}]
+    assert [n["id"] for n in catalog.catalog()[2]] == [1]
+
+
+def test_compatible_problem_reports_the_api_messages_and_tolerates_missing_fields():
+    plan = {"id": 1, "tier": "basic", "panelId": 1}
+    assert catalog.compatible_problem(plan, {"panelId": 1}, {"panelId": 1, "tier": "basic", "sellable": True}) == ""
+    assert catalog.compatible_problem(plan, {"panelId": 2}, {"panelId": 1}) == \
+        "That server type is not available for this plan."
+    assert catalog.compatible_problem(plan, {"panelId": 1}, {"panelId": 2}) == \
+        "The selected location does not match the plan's cluster type."
+    assert catalog.compatible_problem(plan, None, {"panelId": 1, "sellable": False}) == \
+        "This location is not available for new servers right now."
+    assert catalog.compatible_problem(plan, {"panelId": 1}, {"panelId": 1, "tier": " Premium ", "sellable": True}) == \
+        "The selected location does not offer this plan's tier."
+    # Missing fields are compatible, not a crash.
+    assert catalog.compatible_problem({}, {}, {}) == ""
+    assert catalog.compatible_problem(plan, {}, {}) == ""
