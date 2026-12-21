@@ -5,8 +5,8 @@ import hmac
 import re
 import secrets
 from contextlib import closing
-from datetime import datetime
 
+import httpx
 from fastapi import Request
 from fastapi.responses import RedirectResponse
 
@@ -55,31 +55,44 @@ def start_session(user_id: int, to: str) -> RedirectResponse:
     return r
 
 
-def orphan_customer(email: str):
-    """The Zero-Bot customer with this email that no account here has: a
-    signup made it, then could not save its account (a double submit, a
-    locked database). Without this every later signup with the email gets
-    Zero-Bot's 409 and the address is locked out.
+def remember_pending(customer_id: int, email: str):
+    """A Zero-Bot customer this site's signup just made, before its local
+    account was saved. A failed save leaves the row behind so the next
+    signup with the email can take that customer (and not be locked out by
+    Zero-Bot's 409)."""
+    with closing(db()) as c:
+        c.execute("INSERT OR REPLACE INTO pending_customers VALUES (?, ?, ?)",
+                  (customer_id, email.strip().lower(), now()))
+        c.commit()
 
-    Only a customer made within ORPHAN_MINUTES, with no servers, is taken.
-    This starter does not verify addresses, so anyone may sign up with any
-    email: taking an older one would hand a stranger a customer you made
-    from the dashboard, or one whose servers were deleted, and through
-    /sso/panel their panel account. A minutes-old one is a signup's own."""
-    for row in zb.all_pages("/customers", q=email):
-        if (row.get("email") or "").lower() != email or row.get("servers") or not just_made(row.get("createdAt")):
+
+def forget_pending(customer_id: int):
+    with closing(db()) as c:
+        c.execute("DELETE FROM pending_customers WHERE zb_customer_id = ?", (customer_id,))
+        c.commit()
+
+
+def adopt_pending(email: str):
+    """The Zero-Bot customer a recent signup made with this email and could
+    not save (a double submit, a locked database). Only a row this site
+    wrote, at most ORPHAN_MINUTES old, whose Zero-Bot customer still has the
+    same email and no servers is taken; a customer made elsewhere (the
+    dashboard) has no pending row and is never adopted. The row is deleted
+    only when it does not match or Zero-Bot no longer knows it; a matched
+    one is deleted by the signup once the local account is saved."""
+    email = email.strip().lower()
+    cutoff = now() - ORPHAN_MINUTES * 60
+    with closing(db()) as c:
+        rows = c.execute("SELECT zb_customer_id FROM pending_customers WHERE email = ? AND created_at >= ? "
+                         "ORDER BY created_at DESC", (email, cutoff)).fetchall()
+    for r in rows:
+        cid = r["zb_customer_id"]
+        try:
+            row = zb.get(f"/customers/{cid}")
+        except (zb.ZBError, httpx.HTTPError):
+            forget_pending(cid)
             continue
-        with closing(db()) as c:
-            if not c.execute("SELECT 1 FROM users WHERE zb_customer_id = ?", (row["id"],)).fetchone():
-                return row
+        if (row.get("email") or "").lower() == email and not row.get("servers"):
+            return row
+        forget_pending(cid)
     return None
-
-
-def just_made(created_at) -> bool:
-    """createdAt (RFC 3339, from Zero-Bot) is within ORPHAN_MINUTES of now.
-    Missing or unreadable is not."""
-    try:
-        made = datetime.fromisoformat(str(created_at).replace("Z", "+00:00")).timestamp()  # noqa: FURB162 - 3.10
-    except ValueError:
-        return False
-    return abs(now() - made) <= ORPHAN_MINUTES * 60

@@ -35,14 +35,18 @@ def signup(request: Request, email: str = Form(...), username: str = Form(...), 
     try:
         made, _ = zb.call("POST", "/customers", {"email": form["email"], "username": form["username"],
                                                   "firstName": form["first_name"], "lastName": form["last_name"]})
+        # Ours, before the slow password hash and local insert: a failed
+        # save leaves this pending row for the next signup to take over.
+        auth.remember_pending(made["id"], form["email"])
     except zb.ZBError as e:
-        made = auth.orphan_customer(form["email"]) if e.status == 409 else None
+        made = auth.adopt_pending(form["email"]) if e.status == 409 else None
         if not made:
             return web.page(request, "signup.html", error=e.message, form=form)
     try:
         with closing(db()) as c:
             cur = c.execute("INSERT INTO users (email, pw_hash, zb_customer_id, created_at) VALUES (?, ?, ?, ?)",
                             (form["email"], auth.hash_password(password), made["id"], now()))
+            c.execute("DELETE FROM pending_customers WHERE zb_customer_id = ?", (made["id"],))
             c.commit()
             uid = cur.lastrowid
     except sqlite3.IntegrityError:

@@ -25,6 +25,7 @@ def sync_once():
             if r["id"] not in seen:
                 c.execute("DELETE FROM servers WHERE id = ?", (r["id"],))
         c.execute("DELETE FROM webhook_seen WHERE at < ?", (now() - 7 * 86400,))
+        c.execute("DELETE FROM pending_customers WHERE created_at < ?", (now() - 7 * 86400,))
         c.execute("DELETE FROM sessions WHERE expires_at < ?", (now(),))
         c.commit()
         paid = [r["id"] for r in c.execute("SELECT id FROM orders WHERE status = 'paid'").fetchall()]

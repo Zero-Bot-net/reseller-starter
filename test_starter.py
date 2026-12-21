@@ -1864,3 +1864,41 @@ def test_a_customer_chooses_cycles_on_the_order_page(fake):
     c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
     buy = [x for x in fake.calls if x[0] == "POST" and x[1].endswith("/servers")][-1]
     assert buy[2]["cycles"] == 3 and buy[2]["expectedTotal"] == 300.0
+
+
+def test_signup_does_not_adopt_a_fresh_customer_the_site_did_not_make(fake):
+    cid = next(_ids)
+    fake.customers.append({"id": cid, "email": "dash@example.com", "username": "dash", "servers": 0,
+                           "createdAt": datetime.now(timezone.utc).isoformat()})
+    r = TestClient(starter.app, follow_redirects=False).post("/signup", data={
+        "email": "dash@example.com", "username": "dash2", "first_name": "A", "last_name": "B",
+        "password": "correct horse battery"})
+    assert r.status_code == 200 and "already have a customer" in r.text
+    with starter.closing(starter.db()) as d:
+        assert not d.execute("SELECT 1 FROM users WHERE email = ?", ("dash@example.com",)).fetchone()
+
+
+def test_signup_does_not_adopt_a_pending_customer_that_has_servers(fake):
+    cid = next(_ids)
+    fake.customers.append({"id": cid, "email": "busy@example.com", "username": "busy", "servers": 1,
+                           "createdAt": datetime.now(timezone.utc).isoformat()})
+    starter.auth.remember_pending(cid, "busy@example.com")
+    r = TestClient(starter.app, follow_redirects=False).post("/signup", data={
+        "email": "busy@example.com", "username": "busy2", "first_name": "A", "last_name": "B",
+        "password": "correct horse battery"})
+    assert r.status_code == 200 and "already have a customer" in r.text
+    with starter.closing(starter.db()) as d:
+        assert not d.execute("SELECT 1 FROM users WHERE email = ?", ("busy@example.com",)).fetchone()
+        assert not d.execute("SELECT 1 FROM pending_customers WHERE zb_customer_id = ?", (cid,)).fetchone()
+
+
+def test_a_pending_customer_is_taken_on_a_409_and_the_row_cleared(fake):
+    cid = next(_ids)
+    fake.customers.append({"id": cid, "email": "pend@example.com", "username": "pend", "servers": 0,
+                           "createdAt": datetime.now(timezone.utc).isoformat()})
+    starter.auth.remember_pending(cid, "Pend@Example.com")
+    signed_in("pend@example.com")
+    with starter.closing(starter.db()) as d:
+        assert d.execute("SELECT zb_customer_id FROM users WHERE email = ?",
+                         ("pend@example.com",)).fetchone()[0] == cid
+        assert not d.execute("SELECT 1 FROM pending_customers WHERE zb_customer_id = ?", (cid,)).fetchone()
