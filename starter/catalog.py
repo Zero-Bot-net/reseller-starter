@@ -69,16 +69,37 @@ def your_price(cost: float) -> float:
     return round(cost * MARKUP, 2)
 
 
+def retire_option_ids(raw) -> set[int]:
+    """The retiring plan's retireOptions parsed as Zero-Bot does: a
+    comma-separated list of positive ids, anything else skipped."""
+    ids = set()
+    for part in str(raw or "").split(","):
+        try:
+            pid = int(part.strip())
+        except ValueError:
+            continue
+        if pid > 0:
+            ids.add(pid)
+    return ids
+
+
 def plan_change_options(server: dict, plans: list[dict]) -> list[dict]:
     """The plans this server may move to, by the reseller API's rule: same
     tier (lowercased), the same panel when both name one, the same plan
-    type, and not its current plan."""
+    type, and not its current plan. A retiring plan is off sale, and a
+    server on a retiring plan may move only to the plans offered for it."""
     cur = server.get("plan") or {}
     tier = (cur.get("tier") or "").lower()
     ptype = cur.get("planType") or "server"
+    retiring = bool(cur.get("retireAt"))
+    allowed = retire_option_ids(cur.get("retireOptions")) if retiring else None
     out = []
     for p in plans:
+        if p.get("retireAt"):
+            continue
         if p.get("id") == cur.get("id"):
+            continue
+        if retiring and p.get("id") not in allowed:
             continue
         if (p.get("tier") or "").lower() != tier:
             continue

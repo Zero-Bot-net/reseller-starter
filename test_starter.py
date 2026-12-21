@@ -52,7 +52,9 @@ class FakeZB:
         self.me = {"tenant": {"id": 4, "name": "E2E Reseller", "prefix": "rese2e", "status": "active",
                               "allowedTiers": "basic", "siteUrl": "", "supportUrl": "", "accentColor": "#2563eb",
                               "logoUrl": "", "dailySpendCap": 500, "webhookUrl": ""},
-                   "credits": 346.67, "spentToday": 10, "customers": 2, "servers": 1, "domains": []}
+                   "credits": 346.67, "spentToday": 10, "customers": 2, "servers": 1,
+                   "domains": [{"id": 1, "tenantId": 4, "host": "shop.example.com",
+                                "createdAt": "2026-12-20T00:00:00Z"}]}
         self.transactions = [
             {"id": 71, "type": "purchase_server", "direction": "out", "amount": 130.0,
              "description": "Order for customer 2", "reference": "ord-71", "serverId": 501,
@@ -678,6 +680,23 @@ def _plan_server(fake, sid, days=15):
                              expiresAt=(datetime.now(timezone.utc) + timedelta(days=days)).isoformat().replace("+00:00", "Z"))
 
 
+def test_retiring_plans_are_off_sale_and_restrict_plan_choices():
+    low = {"id": 10, "name": "Low", "tier": "basic", "panelId": 1, "planType": "server"}
+    mid = {"id": 11, "name": "Mid", "tier": "basic", "panelId": 1, "planType": "server"}
+    high = {"id": 12, "name": "High", "tier": "basic", "panelId": 1, "planType": "server"}
+    # A retiring plan is never offered as a change target.
+    gone = {**high, "retireAt": "2026-12-31T00:00:00Z"}
+    assert [p["id"] for p in catalog.plan_change_options({"plan": low}, [low, mid, gone])] == [11]
+    # A server on a retiring plan may move only to the plans offered for it.
+    cur = {**low, "retireAt": "2026-12-31T00:00:00Z", "retireOptions": "12"}
+    assert [p["id"] for p in catalog.plan_change_options({"plan": cur}, [low, mid, high])] == [12]
+    assert [p["id"] for p in catalog.plan_change_options(
+        {"plan": {**cur, "retireOptions": " 12 , x ,,0,-3"}}, [low, mid, high])] == [12]
+    # Empty or unreadable retireOptions: no options at all.
+    for opts in ("", None, "nope,0,-2"):
+        assert catalog.plan_change_options({"plan": {**cur, "retireOptions": opts}}, [low, mid, high]) == [], opts
+
+
 def test_the_server_page_offers_only_plans_of_its_tier_and_panel(fake):
     c = signed_in("plans@example.com")
     sid = buy_a_server(c, fake, "planbot")
@@ -694,6 +713,20 @@ def test_the_server_page_offers_only_plans_of_its_tier_and_panel(fake):
     fake.servers[sid].pop("expiresAt")
     page = c.get(f"/servers/{sid}").text
     assert '<option value="3">' in page and "price shown after renewal" in page
+
+
+def test_the_server_page_and_plan_change_survive_a_catalog_failure(fake):
+    c = signed_in("caterr@example.com")
+    sid = buy_a_server(c, fake, "caterrbot")
+    _plan_server(fake, sid)
+    csrf = csrf_of(c)
+    fake.fail_route[("GET", "/me")] = zb.ZBError(502, "Bad gateway")
+    page = c.get(f"/servers/{sid}")
+    assert page.status_code == 200 and "Bad gateway" in page.text and "Could not load plans" in page.text
+    fake.fail_route[("GET", "/me")] = zb.ZBError(502, "Bad gateway")
+    r = c.post(f"/servers/{sid}/plan", data={"csrf": csrf, "new_plan_id": "3"})
+    assert r.status_code == 303 and "error=" in r.headers["location"]
+    assert "Bad gateway" in c.get(r.headers["location"]).text
 
 
 def test_changing_the_plan_is_a_paid_order_done_once(fake):
@@ -878,8 +911,14 @@ def test_shop_admin_needs_basic_auth_and_shows_the_shop(fake, monkeypatch):
     page = c.get("/shop")
     assert page.status_code == 200
     for want in ("E2E Reseller", "rese2e", "active", "basic,premium", "346.67", "10.00", "500.00",
-                 'href="/shop/customers"', 'href="/shop/servers"', "shop admin", "Customers", "Servers"):
+                 'href="/shop/customers"', 'href="/shop/servers"', "shop admin", "Customers", "Servers",
+                 "shop.example.com"):
         assert want in page.text, want
+    assert "{'" not in page.text and "&#39;" not in page.text  # domain hosts, not dict reprs
+    # Empty allowedTiers means every tier, not none.
+    fake.me["tenant"]["allowedTiers"] = ""
+    page = c.get("/shop")
+    assert page.status_code == 200 and "Tiers you may sell: all" in page.text
     # A failing /me shows the API's message in the page, not a 500.
     fake.fail_route[("GET", "/me")] = zb.ZBError(502, "Bad Gateway")
     page = c.get("/shop")

@@ -106,9 +106,14 @@ def server_page(request: Request, server_id: int):
     server = servers.owned_server(user, server_id)
     if not server:
         return PlainTextResponse("No such server.", status_code=404)
+    plan_error = ""
+    try:
+        options = _plan_options(server)
+    except zb.ZBError as e:
+        options, plan_error = [], e.message
     return web.page(request, "server.html", s=server,
-                    suspend_reason=SUSPEND_REASONS.get(server.get("suspendSource") or "", "switched off"),
-                    renew_price=catalog.your_price(catalog.renew_cost(server)), plans=_plan_options(server),
+                    suspend_reason=SUSPEND_REASONS.get(server.get("suspendSource") or "", ""),
+                    renew_price=catalog.your_price(catalog.renew_cost(server)), plans=options, plan_error=plan_error,
                     ok=request.query_params.get("ok", ""), error=request.query_params.get("error", ""))
 
 
@@ -124,7 +129,11 @@ def change_plan(request: Request, server_id: int, csrf: str = Form(...), new_pla
         wanted = int(new_plan_id)
     except ValueError:
         wanted = 0
-    plan = next((p for p in catalog.plan_change_options(server, catalog.catalog()[0]) if p["id"] == wanted), None)
+    try:
+        plans = catalog.catalog()[0]
+    except zb.ZBError as e:
+        return _server_back(server_id, error=e.message)
+    plan = next((p for p in catalog.plan_change_options(server, plans) if p["id"] == wanted), None)
     if not plan:
         return PlainTextResponse("No such plan for this server.", status_code=400)
     estimate = catalog.plan_change_estimate(server, plan)
