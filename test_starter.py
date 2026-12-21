@@ -464,6 +464,9 @@ def test_a_form_without_its_token_is_refused(fake):
     c = signed_in("csrf@example.com")
     r = c.post("/order", data={"csrf": "wrong", "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 1})
     assert r.status_code == 403
+    # A non-ASCII token is a mismatch (403), not a 500 from compare_digest.
+    r = c.post("/order", data={"csrf": "é", "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 1})
+    assert r.status_code == 403
 
 
 def test_panel_sign_in(fake):
@@ -576,28 +579,30 @@ def test_a_server_page_shows_only_its_owners_server(fake):
         assert not d.execute("SELECT 1 FROM servers WHERE id = ?", (sid,)).fetchone()
 
 
-def test_suspend_and_unsuspend_a_server(fake):
+def test_customers_cannot_suspend_or_unsuspend_a_server(fake):
+    """Suspension is the shop's control: the customer router has no such
+    route and the server page offers no suspend/unsuspend form."""
     c = signed_in("susp@example.com")
     sid = buy_a_server(c, fake, "sbot")
     fake.servers[sid]["status"] = "running"
+    csrf = csrf_of(c)
+    for action in ("suspend", "unsuspend"):
+        r = c.post(f"/servers/{sid}/{action}", data={"csrf": csrf})
+        assert r.status_code in (404, 405), action
+        assert ("POST", f"/servers/{sid}/{action}") not in [x[:2] for x in fake.calls]
     page = c.get(f"/servers/{sid}").text
-    assert f'action="/servers/{sid}/suspend"' in page and "Unsuspend" not in page
-    r = c.post(f"/servers/{sid}/suspend", data={"csrf": csrf_of(c)})
-    assert r.status_code == 303 and r.headers["location"].startswith(f"/servers/{sid}?ok=")
-    assert ("POST", f"/servers/{sid}/suspend") in [x[:2] for x in fake.calls]
+    assert f'action="/servers/{sid}/suspend"' not in page
+    assert f'action="/servers/{sid}/unsuspend"' not in page
+    assert ">Suspend<" not in page and ">Unsuspend<" not in page
+    assert f'action="/servers/{sid}/delete"' in page and f'action="/servers/{sid}/renew"' in page
+    # A server the shop suspended still shows why, and renewing stays on offer.
+    fake.servers[sid].update(suspended=True, suspendSource="shop")
+    starter.servers.refresh_server(sid)
+    page = c.get(f"/servers/{sid}").text
+    assert "Suspended by the shop." in page
+    assert "stays off until the shop switches it back on" in page
+    assert f'action="/servers/{sid}/suspend"' not in page and f'action="/servers/{sid}/unsuspend"' not in page
     assert fake.servers[sid]["suspended"] is True
-    page = c.get(f"/servers/{sid}").text
-    assert "Unsuspend" in page and "switched off by the shop" in page
-    fake.fail_route[("POST", f"/servers/{sid}/unsuspend")] = zb.ZBError(409, "This server is held by support; you cannot switch it on.")
-    r = c.post(f"/servers/{sid}/unsuspend", data={"csrf": csrf_of(c)})
-    assert r.status_code == 303 and "error=" in r.headers["location"]
-    assert "cannot switch it on" in c.get(r.headers["location"]).text
-    assert fake.servers[sid]["suspended"] is True
-    r = c.post(f"/servers/{sid}/unsuspend", data={"csrf": csrf_of(c)})
-    assert r.status_code == 303 and "ok=" in r.headers["location"]
-    assert fake.servers[sid]["suspended"] is False
-    page = c.get(f"/servers/{sid}").text
-    assert f'action="/servers/{sid}/suspend"' in page and "Unsuspend" not in page
 
 
 def test_auto_renew_toggles_through_the_api(fake):
@@ -895,6 +900,8 @@ def test_shop_admin_forms_need_the_csrf_cookie_token(fake, monkeypatch):
     assert c.post(f"/shop/customers/{cid}/suspend", data={}).status_code == 403
     r = c.post(f"/shop/customers/{cid}/suspend", data={"csrf_admin": "wrong"})
     assert r.status_code == 403 and "Form expired" in r.text
+    # A non-ASCII token is a mismatch (403), not a 500 from compare_digest.
+    assert c.post(f"/shop/customers/{cid}/suspend", data={"csrf_admin": "é"}).status_code == 403
     assert not [x for x in fake.calls if x[1] == f"/customers/{cid}/suspend"]
     r = c.post(f"/shop/customers/{cid}/suspend", data={"csrf_admin": token})
     assert r.status_code == 303 and r.headers["location"].startswith("/shop/customers?ok=")

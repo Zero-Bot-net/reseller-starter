@@ -9,7 +9,7 @@
   {% if ok %}<p class="ok">{{ ok }}</p>{% endif %}
   {% if error %}<p class="error">{{ error }}</p>{% endif %}
   <p class="muted">{{ s.identifier or s.id }} · {{ (s.plan or {}).name or "plan" }} · {{ "suspended" if s.suspended else s.status }}</p>
-  {% if s.suspended %}<p class="error">Suspended: {{ suspend_reason }}.</p>{% endif %}
+  {% if s.suspended %}<p class="error">Suspended{% if suspend_reason %} {{ suspend_reason }}{% endif %}.</p>{% endif %}
   <p>{% if s.expiresAt %}Paid until {{ s.expiresAt[:10] }}{% else %}No term{% endif %}
     · auto-renew {{ "on" if s.autoRenew else "off" }}
     {% if s.renewalCost is defined and s.renewalCost %}<span class="muted">· renewal cost {{ "%.2f"|format(s.renewalCost) }}</span>{% endif %}</p>
@@ -30,22 +30,20 @@
   </form>
 
   <div class="row">
-    {% if s.suspended %}
-    <form method="post" action="/servers/{{ s.id }}/unsuspend">
-      <input type="hidden" name="csrf" value="{{ csrf }}"><button>Unsuspend</button></form>
-    {% else %}
-    <form method="post" action="/servers/{{ s.id }}/suspend">
-      <input type="hidden" name="csrf" value="{{ csrf }}"><button>Suspend</button></form>
-    {% endif %}
     {% if s.status != "deleted" %}
     <form method="post" action="/servers/{{ s.id }}/delete" onsubmit="return confirm('Delete this server? Its files are gone and nothing is refunded.')">
       <input type="hidden" name="csrf" value="{{ csrf }}"><button>Delete server</button></form>
     {% endif %}
   </div>
-  <p class="muted">Suspend switches the server off on the panel (only this shop can switch it back on; a renewal leaves it off).</p>
+  {% if s.suspended %}<p class="muted">A suspended server stays off until the shop switches it back on; renewing an expired one does not switch it back on by itself.</p>{% endif %}
 </div>
 
-{% if plans %}
+{% if plan_error %}
+<div class="card">
+  <h2>Change plan</h2>
+  <p class="error">Could not load plans: {{ plan_error }}</p>
+</div>
+{% elif plans %}
 <div class="card">
   <h2>Change plan</h2>
   <form method="post" action="/servers/{{ s.id }}/plan">

@@ -82,7 +82,7 @@ def admin_page(request: Request, name: str, **ctx):
 def check_csrf(request: Request, csrf_admin: str):
     """None when an admin POST's token matches the cookie; else 403."""
     cookie = request.cookies.get(CSRF_COOKIE, "")
-    if not cookie or not csrf_admin or not secrets.compare_digest(csrf_admin, cookie):
+    if not cookie or not csrf_admin or not secrets.compare_digest(csrf_admin.encode("utf-8"), cookie.encode("utf-8")):
         return PlainTextResponse("Form expired; go back and try again.", status_code=403)
     return None
 

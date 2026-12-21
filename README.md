@@ -23,7 +23,7 @@ Keep these when you change it:
 | The API key | `ZB_KEY`, an environment variable on your server. Never in a page, an app or a repository. |
 | Your customers | Your own accounts here: scrypt passwords, sessions in the database, a CSRF token on every form. Zero-Bot never sees their passwords. |
 | Buying and renewing | An order is paid first, then done on Zero-Bot with an `Idempotency-Key` made with the order. After a timeout the same key is sent again, so your wallet is charged once. |
-| Managing a server | `/servers/{id}` fetches the server fresh from the API and checks it is the signed-in customer's. From there: renew, change plan (a paid `plan` order, prorated difference in daily rate; a downgrade costs nothing), auto-renew on or off, suspend/unsuspend, and delete (confirm dialog; nothing is refunded). |
+| Managing a server | `/servers/{id}` fetches the server fresh from the API and checks it is the signed-in customer's. From there: renew, change plan (a paid `plan` order, prorated difference in daily rate; a downgrade costs nothing), auto-renew on or off, and delete (confirm dialog; nothing is refunded). Suspending a server is the shop's control, in the `/shop` admin desk (or the Zero-Bot dashboard), never the customer's; a suspended server shows why and stays off until the shop switches it back on. |
 | Account edit | `/account` fills the form from the Zero-Bot customer row and saves it with `PATCH /customers/{id}`; Zero-Bot validates the fields and its message is shown back. |
 | Price changes | The most Zero-Bot can charge is sent as `expectedTotal`. A price that rose since is refused (409, nothing taken) instead of sold at a loss. |
 | Shop admin | `/shop` is a small desk for the reseller, behind HTTP Basic (`SHOP_ADMIN_PASSWORD`; off, 404, until it is set): the wallet and tenant, customers (suspend, invite, delete), servers (suspend, auto-renew, panel access, delete), wallet transactions, webhook deliveries (test, retry) and the brand / panel-domain settings. Its forms use their own CSRF cookie. |
@@ -97,9 +97,9 @@ behind https: Basic auth sends the password on every request. Admin forms carry 
 - `/shop/customers` — search and page through Zero-Bot customers, see which have an account on this site, suspend,
   unsuspend, make a one-time invite link (that sets the customer's Zero-Bot password, not their login here), or delete.
   Suspending or deleting signs them out of this site too.
-- `/shop/servers` and `/shop/servers/{id}` — filter and page; suspend/unsuspend, toggle auto-renew, make the shop's
-  own Zero-Bot account a subuser on the server's panel, or delete (clears the local cache row). Renewing and plan
-  changes stay on the customer's own server page.
+- `/shop/servers` and `/shop/servers/{id}` — filter and page; suspend/unsuspend (the customer's page has no such
+  button), toggle auto-renew, make the shop's own Zero-Bot account a subuser on the server's panel, or delete (clears
+  the local cache row). Renewing and plan changes stay on the customer's own server page.
 - `/shop/transactions` — Zero-Bot's charges to your wallet (filter by type), to reconcile what you billed.
 - `/shop/webhooks` — webhook URL and secret state, event list, recent deliveries with a retry button and a test
   button.
@@ -159,7 +159,7 @@ starter/routes/       one module per feature:
   auth.py             signup, login, logout
   account.py          /account (view and edit the customer's details)
   panel.py            /sso/panel
-  shop.py             home, order, pay, server page and its actions, renew
+  shop.py             home, order, pay, server page and its actions (renew, plan, auto-renew, delete)
   webhooks.py         /webhooks/zero-bot
   admin.py            /shop (dashboard, customers, servers, transactions, webhooks, settings) behind Basic auth
 templates/            the pages (home, order, pay, server, account, login, signup, shop_*)

@@ -18,11 +18,11 @@ router = APIRouter()
 # suspended it, admin = Zero-Bot support, user = the customer's account,
 # reseller = the shop itself is switched off, expiry = its term ran out.
 SUSPEND_REASONS = {
-    "shop": "switched off by the shop",
-    "admin": "switched off by Zero-Bot support",
-    "user": "switched off with your account",
-    "reseller": "switched off by Zero-Bot support",
-    "expiry": "switched off because its term ran out",
+    "shop": "by the shop",
+    "admin": "by Zero-Bot support",
+    "user": "with your account",
+    "reseller": "by Zero-Bot support",
+    "expiry": "because its term ran out",
 }
 
 
@@ -152,38 +152,6 @@ def auto_renew(request: Request, server_id: int, csrf: str = Form(...), enabled:
     server["autoRenew"] = on
     servers.store_server(server)
     return _server_back(server_id, ok="Auto-renew is on." if on else "Auto-renew is off.")
-
-
-@router.post("/servers/{server_id}/suspend")
-def suspend(request: Request, server_id: int, csrf: str = Form(...)):
-    user, go = web.need_user(request, csrf)
-    if go:
-        return go
-    server = servers.owned_server(user, server_id)
-    if not server:
-        return PlainTextResponse("No such server.", status_code=404)
-    try:
-        zb.call("POST", f"/servers/{server_id}/suspend")
-    except zb.ZBError as e:
-        return _server_back(server_id, error=e.message)
-    servers.refresh_server(server_id)
-    return _server_back(server_id, ok="Server suspended.")
-
-
-@router.post("/servers/{server_id}/unsuspend")
-def unsuspend(request: Request, server_id: int, csrf: str = Form(...)):
-    user, go = web.need_user(request, csrf)
-    if go:
-        return go
-    server = servers.owned_server(user, server_id)
-    if not server:
-        return PlainTextResponse("No such server.", status_code=404)
-    try:
-        zb.call("POST", f"/servers/{server_id}/unsuspend")
-    except zb.ZBError as e:
-        return _server_back(server_id, error=e.message)
-    servers.refresh_server(server_id)
-    return _server_back(server_id, ok="Server switched back on.")
 
 
 @router.post("/servers/{server_id}/delete")

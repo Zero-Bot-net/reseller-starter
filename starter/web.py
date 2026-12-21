@@ -37,6 +37,6 @@ def need_user(request: Request, csrf: str | None = None):
     user, sess = auth.current_user(request)
     if not user:
         return None, RedirectResponse("/login?" + urlencode({"next": request.url.path}), status_code=303)
-    if csrf is not None and not hmac.compare_digest(csrf, sess["csrf"]):
+    if csrf is not None and not hmac.compare_digest(csrf.encode("utf-8"), sess["csrf"].encode("utf-8")):
         return None, PlainTextResponse("Form expired; go back and try again.", status_code=403)
     return user, None
