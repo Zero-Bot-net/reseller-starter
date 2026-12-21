@@ -111,9 +111,10 @@ def _fulfil(o):
                 c.commit()
                 servers.store_server(row)
             elif o["kind"] == "plan":
-                # No expectedTotal: the estimate is prorated with plan-level
-                # prices and a small difference can refuse a valid change.
-                zb.call("POST", f"/servers/{o['server_id']}/plan", {"newPlanId": body["newPlanId"]},
+                payload = {"newPlanId": body["newPlanId"]}
+                if "expectedTotal" in body:
+                    payload["expectedTotal"] = body["expectedTotal"]
+                zb.call("POST", f"/servers/{o['server_id']}/plan", payload,
                         idempotency_key=o["idem_key"])
                 c.execute("UPDATE orders SET status = 'done' WHERE id = ?", (oid,))
             else:

@@ -18,6 +18,8 @@
     <select id="node_id" name="node_id" required>
       {% for n in nodes %}<option value="{{ n.id }}">{{ n.name }}{% if n.locationName %} · {{ n.locationName }}{% endif %}{% if n.addedCost %} · +{{ "%.2f"|format(n.addedCost) }}/month{% endif %}</option>{% endfor %}
     </select>
+    <label for="cycles">Cycles</label>
+    <input id="cycles" name="cycles" type="number" min="1" max="100" value="1" required>
     <p><button class="primary">Continue to payment</button></p>
   </form>
   <p class="muted">Final price for your chosen location and server type is shown on the payment page before you pay.</p>

@@ -11,9 +11,9 @@
   <p class="muted">{{ s.identifier or s.id }} · {{ (s.plan or {}).name or "plan" }} · {{ "suspended" if s.suspended else s.status }}</p>
   {% if s.suspended %}<p class="error">Suspended{% if suspend_reason %} {{ suspend_reason }}{% endif %}.</p>{% endif %}
   <p>{% if s.expiresAt %}Paid until {{ s.expiresAt[:10] }}{% else %}No term{% endif %}
-    · auto-renew {{ "on" if s.autoRenew else "off" }}
-    {% if s.renewalCost is defined and s.renewalCost %}<span class="muted">· renewal cost {{ "%.2f"|format(s.renewalCost) }}</span>{% endif %}</p>
+    · auto-renew {{ "on" if s.autoRenew else "off" }}</p>
   {% if s.node %}<p class="muted">Location: {{ s.node.name }}{% if s.node.locationName %} · {{ s.node.locationName }}{% endif %}</p>{% endif %}
+  {% if server_orders %}<p class="muted">Orders: {% for o in server_orders %}<a href="/orders/{{ o.id }}">#{{ o.id }} {{ o.kind }} · {{ o.status }}</a>{% if not loop.last %} · {% endif %}{% endfor %}</p>{% endif %}
   {% if s.panelUrl %}<p><a href="{{ s.panelUrl }}" target="_blank" rel="noopener">Open on the panel as the shop</a></p>{% endif %}
 
   <form method="post" action="/servers/{{ s.id }}/renew" class="row">
@@ -42,6 +42,11 @@
 <div class="card">
   <h2>Change plan</h2>
   <p class="error">Could not load plans: {{ plan_error }}</p>
+</div>
+{% elif plan_note %}
+<div class="card">
+  <h2>Change plan</h2>
+  <p class="muted">{{ plan_note }}</p>
 </div>
 {% elif plans %}
 <div class="card">

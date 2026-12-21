@@ -51,18 +51,23 @@ def order_page(request: Request):
         return go
     plans, eggs, nodes = catalog.catalog()
     for p in plans:
-        # From: the cheapest location, before a node's surcharge. The order
-        # page shows the whole price for the node picked, before paying.
-        p["yourPrice"] = catalog.your_price(float(p.get("priceFrom") or p.get("price") or 0))
+        # From: the cheapest location that may sell this plan, at its own
+        # price. The order page shows the whole price for the node picked,
+        # before paying.
+        compat = [n for n in nodes if not catalog.compatible_problem(p, None, n)]
+        p["yourPrice"] = catalog.your_price(
+            min(catalog.buy_cost(p, n) for n in compat) if compat else catalog.buy_cost(p, None))
     return web.page(request, "order.html", plans=plans, eggs=eggs, nodes=nodes, error="")
 
 
 @router.post("/order")
 def order(request: Request, csrf: str = Form(...), name: str = Form(...), plan_id: int = Form(...),
-          egg_id: int = Form(...), node_id: int = Form(...)):
+          egg_id: int = Form(...), node_id: int = Form(...), cycles: int = Form(1)):
     user, go = web.need_user(request, csrf)
     if go:
         return go
+    if not 1 <= cycles <= 100:
+        return PlainTextResponse("Cycles must be between 1 and 100.", status_code=400)
     plans, eggs, nodes = catalog.catalog()
     plan = next((p for p in plans if p["id"] == plan_id), None)
     egg = next((e for e in eggs if e["id"] == egg_id), None)
@@ -72,9 +77,9 @@ def order(request: Request, csrf: str = Form(...), name: str = Form(...), plan_i
     problem = catalog.compatible_problem(plan, egg, node)
     if problem:
         return PlainTextResponse(problem, status_code=400)
-    cost = catalog.buy_cost(plan, node)
-    body = {"name": name.strip()[:60] or "server", "planId": plan_id, "eggId": egg_id, "nodeId": node_id, "cycles": 1,
-            "expectedTotal": cost}
+    cost = catalog.up_to_cent(catalog.buy_cost(plan, node) * cycles)
+    body = {"name": name.strip()[:60] or "server", "planId": plan_id, "eggId": egg_id, "nodeId": node_id,
+            "cycles": cycles, "expectedTotal": cost}
     oid = orders.new_order(user, "buy", body, catalog.your_price(cost))
     return RedirectResponse(f"/orders/{oid}", status_code=303)
 
@@ -92,15 +97,18 @@ def renew(request: Request, server_id: int, csrf: str = Form(...)):
     return RedirectResponse(f"/orders/{oid}", status_code=303)
 
 
-def _plan_options(server: dict) -> list[dict]:
+def _plan_options(server: dict, plans: list[dict], nodes: list[dict]) -> tuple[list[dict], str]:
     """The plans this server may move to, each with what the change costs
-    this shop over the days left and the customer's price of it."""
-    plans = catalog.catalog()[0]
+    this shop over the days left and the customer's price of it, and a note
+    when the server has no live term (no plan can be priced then)."""
+    node_store = catalog.store_node_for(server, nodes)
     out = []
     for p in catalog.plan_change_options(server, plans):
-        est = catalog.plan_change_estimate(server, p)
+        est = catalog.plan_change_estimate(server, p, node_store)
         out.append({**p, "change": est, "changePrice": catalog.your_price(est) if est is not None else None})
-    return out
+    if out and all(o["change"] is None for o in out):
+        return [], "Renew the server first to change its plan."
+    return out, ""
 
 
 @router.get("/servers/{server_id}", response_class=HTMLResponse)
@@ -111,14 +119,23 @@ def server_page(request: Request, server_id: int):
     server = servers.owned_server(user, server_id)
     if not server:
         return PlainTextResponse("No such server.", status_code=404)
-    plan_error = ""
+    options, plan_note, plan_error = [], "", ""
     try:
-        options = _plan_options(server)
+        plans, _, nodes = catalog.catalog()
     except zb.ZBError as e:
-        options, plan_error = [], e.message
+        plans, nodes, plan_error = [], [], e.message
+    except httpx.HTTPError:
+        plans, nodes, plan_error = [], [], "Zero-Bot did not answer."
+    if not plan_error:
+        options, plan_note = _plan_options(server, plans, nodes)
+    with closing(db()) as c:
+        server_orders = c.execute(
+            "SELECT id, kind, status FROM orders WHERE user_id = ? AND server_id = ? ORDER BY id DESC LIMIT 5",
+            (user["id"], server_id)).fetchall()
     return web.page(request, "server.html", s=server,
                     suspend_reason=SUSPEND_REASONS.get(server.get("suspendSource") or "", ""),
                     renew_price=catalog.your_price(catalog.renew_cost(server)), plans=options, plan_error=plan_error,
+                    plan_note=plan_note, server_orders=server_orders,
                     ok=request.query_params.get("ok", ""), error=request.query_params.get("error", ""))
 
 
@@ -135,16 +152,17 @@ def change_plan(request: Request, server_id: int, csrf: str = Form(...), new_pla
     except ValueError:
         wanted = 0
     try:
-        plans = catalog.catalog()[0]
+        plans, _, nodes = catalog.catalog()
     except zb.ZBError as e:
         return _server_back(server_id, error=e.message)
     plan = next((p for p in catalog.plan_change_options(server, plans) if p["id"] == wanted), None)
     if not plan:
         return PlainTextResponse("No such plan for this server.", status_code=400)
-    estimate = catalog.plan_change_estimate(server, plan)
+    estimate = catalog.plan_change_estimate(server, plan, catalog.store_node_for(server, nodes))
     if estimate is None:
         return PlainTextResponse("This server's term has ended; renew it first, then change the plan.", status_code=400)
-    oid = orders.new_order(user, "plan", {"newPlanId": plan["id"], "newPlanName": plan["name"]},
+    oid = orders.new_order(user, "plan", {"newPlanId": plan["id"], "newPlanName": plan["name"],
+                                          "expectedTotal": estimate},
                            catalog.your_price(estimate), server_id)
     return RedirectResponse(f"/orders/{oid}", status_code=303)
 

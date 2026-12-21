@@ -2,7 +2,7 @@
 {% block body %}
 <div class="card">
   <h1>Order #{{ order.id }}</h1>
-  <p>{% if order.kind == "buy" %}New server {{ body.name }}{% elif order.kind == "plan" %}Change plan: {{ body.newPlanName }} on server #{{ order.server_id }}{% else %}Renew server #{{ order.server_id }}{% endif %} · <strong>{{ "%.2f"|format(order.price) }}</strong></p>
+  <p>{% if order.kind == "buy" %}New server {{ body.name }}{% if body.cycles and body.cycles > 1 %} ({{ body.cycles }} cycles){% endif %}{% elif order.kind == "plan" %}Change plan: {{ body.newPlanName }} on server #{{ order.server_id }}{% else %}Renew server #{{ order.server_id }}{% endif %} · <strong>{{ "%.2f"|format(order.price) }}</strong></p>
   {% if order.kind == "buy" and (buy_plan or buy_egg or buy_node) %}
   <p class="muted">{% if buy_plan %}Plan {{ buy_plan }}{% endif %}{% if buy_plan and (buy_egg or buy_node) %} · {% endif %}{% if buy_egg %}Server type {{ buy_egg }}{% endif %}{% if buy_egg and buy_node %} · {% endif %}{% if buy_node %}Location {{ buy_node }}{% endif %}</p>
   {% endif %}

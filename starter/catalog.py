@@ -31,7 +31,8 @@ def catalog():
     allowed = {t.strip() for t in (me["tenant"].get("allowedTiers") or "").split(",") if t.strip()}
     allowed_lower = {t.lower() for t in allowed}
     plans = [p for p in zb.get("/plans").get("data", [])
-             if (p.get("planType") or "server") == "server" and (not allowed or p.get("tier") in allowed)]
+             if (p.get("planType") or "server") == "server" and not p.get("retireAt")
+             and (not allowed or p.get("tier") in allowed)]
     nodes = []
     for n in zb.get("/nodes").get("data", []):
         if n.get("sellable") is False or n.get("maintenance") is True:
@@ -47,6 +48,8 @@ def compatible_problem(plan: dict, egg: dict | None, node: dict | None) -> str:
     """Why Zero-Bot would refuse this plan, server type and location, in the
     API's own words; "" when they go together. A field either side does not
     have (an older API, a fake) is treated as compatible."""
+    if plan.get("retireAt"):
+        return "This plan is no longer sold. Please choose another."
     if egg is not None and plan.get("panelId") is not None and egg.get("panelId") is not None \
             and plan["panelId"] != egg["panelId"]:
         return "That server type is not available for this plan."
@@ -77,11 +80,59 @@ def surcharge(monthly: float, cycle: str) -> float:
     return float(monthly or 0) * cycle_days(cycle) / 30
 
 
+def _round_half_up(x: float) -> int:
+    """Go's math.Round for the non-negative amounts used here: halves go away
+    from zero."""
+    return math.floor(x + 0.5)
+
+
+def node_cycle_price(plan: dict, node_store: dict | None) -> float | None:
+    """One cycle of plan on a location at its real price, as Zero-Bot's
+    CyclePrice works it out: an exact plan/location price when set, else the
+    location's percent for the plan's tier, else None (the caller falls
+    back to the plan's list price)."""
+    if node_store is None:
+        return None
+    exact = node_store.get("exactPrices") or {}
+    for k in (plan.get("id"), str(plan.get("id"))):
+        if k is not None and k in exact and exact[k] is not None:
+            return float(exact[k])
+    bp = node_store.get("pricePercentBp")
+    if bp is not None and plan.get("price") is not None:
+        bp = int(bp)
+        price = float(plan["price"])
+        if bp == 0:
+            return price
+        return max(0.0, float(_round_half_up(price * (10000 + bp) / 10000)))
+    return None
+
+
+def store_node_for(server: dict, nodes: list[dict]) -> dict | None:
+    """The catalog's location entry for this server's node, if it lists it."""
+    nid = (server.get("node") or {}).get("id")
+    if nid is None:
+        return None
+    return next((n for n in nodes if n.get("id") == nid), None)
+
+
+def _time_reached(raw) -> bool:
+    """An ISO time (or epoch seconds) that has passed now."""
+    if isinstance(raw, (int, float)):
+        return raw <= time.time()
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp() <= time.time()  # noqa: FURB162
+    except ValueError:
+        return False
+
+
 def buy_cost(plan: dict, node: dict | None) -> float:
-    """The most one cycle of plan on node costs your wallet: the dearest
-    location's price (priceTo, or preorderTo for a pre-order) plus the
-    node's surcharge."""
-    base = max(float(plan.get("priceTo") or plan.get("price") or 0), float(plan.get("preorderTo") or 0))
+    """The most one cycle of plan on node costs your wallet: the node's own
+    price for the plan when Zero-Bot lists it (exact price or the location's
+    percent), else the dearest location's price (priceTo), plus the node's
+    surcharge."""
+    base = node_cycle_price(plan, node)
+    if base is None:
+        base = max(float(plan.get("priceTo") or plan.get("price") or 0), float(plan.get("price") or 0))
     return up_to_cent(base + surcharge((node or {}).get("addedCost"), plan.get("billingCycle")))
 
 
@@ -145,11 +196,37 @@ def plan_change_options(server: dict, plans: list[dict]) -> list[dict]:
     return out
 
 
-def plan_change_estimate(server: dict, new_plan: dict) -> float | None:
+def server_cycle_price(server: dict, node_store: dict | None) -> float:
+    """What one cycle of this server's plan costs now, as Zero-Bot's
+    RenewalPriceBy works it out: a scheduled next renewal price when due and
+    lower, else the server's own renewal price, else what the plan costs on
+    its node, else the plan's price."""
+    plan = server.get("plan") or {}
+    next_price = server.get("nextRenewalPrice")
+    renewal = float(server.get("renewalPrice") or 0)
+    if next_price is not None and server.get("nextRenewalPriceFrom") is not None \
+            and _time_reached(server.get("nextRenewalPriceFrom")):
+        next_val = float(next_price)
+        if not (renewal > 0 and next_val >= renewal):
+            return next_val
+    if renewal > 0:
+        return renewal
+    if server.get("node") and node_store is not None:
+        cycle = node_cycle_price(plan, node_store)
+        if cycle is not None:
+            return cycle
+    if plan.get("priceTo") is not None:
+        return max(float(plan.get("priceTo") or 0), float(plan.get("price") or 0))
+    return float(plan.get("price") or 0)
+
+
+def plan_change_estimate(server: dict, new_plan: dict, node_store: dict | None = None) -> float | None:
     """The most Zero-Bot charges your wallet now to move server to
     new_plan: the difference in daily rate between the two plans over the
-    days left. A downgrade costs nothing and refunds nothing (0.0). None
-    when the server has no term or its term has ended (renew it first)."""
+    days left, at the server node's real prices when known (Zero-Bot's
+    CyclePrice / RenewalPriceBy). A downgrade costs nothing and refunds
+    nothing (0.0). None when the server has no term or its term has ended
+    (renew it first)."""
     raw = server.get("expiresAt")
     if not raw:
         return None
@@ -161,9 +238,14 @@ def plan_change_estimate(server: dict, new_plan: dict) -> float | None:
     if remaining <= 0:
         return None
     cur_plan = server.get("plan") or {}
-    cur_base = float(server.get("renewalPrice") or 0) or max(float(cur_plan.get("price") or 0),
-                                                             float(cur_plan.get("priceTo") or 0))
-    new_base = max(float(new_plan.get("priceTo") or 0), float(new_plan.get("price") or 0))
+    cur_base = server_cycle_price(server, node_store)
+    new_base = node_cycle_price(new_plan, node_store)
+    if new_base is None:
+        new_base = max(float(new_plan.get("priceTo") or 0), float(new_plan.get("price") or 0))
     cur_days = cycle_days(cur_plan.get("billingCycle"))
     new_days = cycle_days(new_plan.get("billingCycle"))
-    return up_to_cent(max(0.0, (new_base / new_days - cur_base / cur_days) * remaining))
+    cur_daily = cur_base / cur_days
+    new_daily = new_base / new_days
+    if new_daily <= cur_daily:
+        return 0.0
+    return _round_half_up((new_daily - cur_daily) * remaining * 100) / 100

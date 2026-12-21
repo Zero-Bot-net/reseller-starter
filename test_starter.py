@@ -444,7 +444,8 @@ def test_the_price_is_a_markup_on_the_most_zero_bot_charges(fake):
     plan = {"price": 100, "priceFrom": 90, "priceTo": 140, "billingCycle": "quarterly"}
     # dearest location 140 + a 10/month node surcharge for 3 months
     assert starter.buy_cost(plan, {"addedCost": 10}) == 170
-    assert starter.buy_cost({**plan, "preorderTo": 200}, {"addedCost": 0}) == 200
+    # No pre-order path: preorderTo is ignored, the dearest location price is used.
+    assert starter.buy_cost({**plan, "preorderTo": 200}, {"addedCost": 0}) == 140
     assert starter.buy_cost({"price": 100}, None) == 100
     server = {"renewalPrice": 120, "extraRenewalPrice": 2, "plan": {"price": 100, "billingCycle": "weekly"},
               "node": {"addedCost": 3}}
@@ -592,9 +593,10 @@ def test_a_server_page_shows_only_its_owners_server(fake):
     assert r.status_code == 303 and r.headers["location"].startswith("/login")
     page = c.get(f"/servers/{sid}")
     assert page.status_code == 200
-    for want in ("owned", "abc123", "Starter", "eu1", "Germany", "2031-01-01", "120.00", "Open panel",
-                 "Turn auto-renew off", "Renew one cycle"):
+    for want in ("owned", "abc123", "Starter", "eu1", "Germany", "2031-01-01", "Open panel",
+                 "Turn auto-renew off", "Renew one cycle", "156.00"):
         assert want in page.text, want
+    assert "120.00" not in page.text  # the shop's wallet cost is not shown to the customer
     other = signed_in("other@example.com")
     assert other.get(f"/servers/{sid}").status_code == 404
     assert c.get("/servers/999999").status_code == 404
@@ -733,10 +735,15 @@ def test_the_server_page_offers_only_plans_of_its_tier_and_panel(fake):
     assert '<option value="4">' not in page  # another panel
     assert '<option value="5">' not in page  # another plan type
     assert "Estimated: Zero-Bot charges the prorated difference in daily rate" in page
-    # No term yet: no estimate, and the form still shows the plan without a price.
-    fake.servers[sid].pop("expiresAt")
-    page = c.get(f"/servers/{sid}").text
-    assert '<option value="3">' in page and "price shown after renewal" in page
+    # No term yet (or an ended one): the plan form is hidden until renewed.
+    for term in (None, "2001-01-01T00:00:00Z"):
+        if term is None:
+            fake.servers[sid].pop("expiresAt")
+        else:
+            fake.servers[sid]["expiresAt"] = term
+        page = c.get(f"/servers/{sid}").text
+        assert "Renew the server first to change its plan." in page
+        assert f'action="/servers/{sid}/plan"' not in page
 
 
 def test_the_server_page_and_plan_change_survive_a_catalog_failure(fake):
@@ -766,14 +773,14 @@ def test_changing_the_plan_is_a_paid_order_done_once(fake):
     with starter.closing(starter.db()) as d:
         o = d.execute("SELECT kind, status, price, body FROM orders WHERE id = ?", (oid,)).fetchone()
     assert o["kind"] == "plan" and o["status"] == "unpaid"
-    assert json.loads(o["body"]) == {"newPlanId": 3, "newPlanName": "Starter Plus"}
+    assert json.loads(o["body"]) == {"newPlanId": 3, "newPlanName": "Starter Plus", "expectedTotal": 30.0}
     assert 0 < o["price"] < 40  # the prorated difference of ~15 days, marked up
     assert f"{o['price']:.2f}" in pay
     c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
     assert "Done." in c.get(f"/orders/{oid}").text and "Its plan has been changed." in c.get(f"/orders/{oid}").text
     plan_calls = [x for x in fake.calls if x[0] == "POST" and x[1] == f"/servers/{sid}/plan"]
     assert len(plan_calls) == 1
-    assert plan_calls[0][2] == {"newPlanId": 3}  # no expectedTotal, no extra fields
+    assert plan_calls[0][2] == {"newPlanId": 3, "expectedTotal": 30.0}
     assert plan_calls[0][3].startswith("plan-")
     # The cache was refreshed after fulfilment: the page shows the new plan.
     assert "Starter Plus" in c.get(f"/servers/{sid}").text
@@ -1593,3 +1600,128 @@ def test_a_zero_bot_failure_on_a_page_is_a_502_with_its_message(fake):
     fake.fail_route[("GET", "/plans")] = httpx.ConnectTimeout("timeout")
     r = c.get("/order")
     assert r.status_code == 502 and r.text == "Zero-Bot did not answer. Try again in a moment."
+
+
+# ---------------------------------------------------- second review fixes
+
+def test_node_pricing_uses_exact_prices_and_location_percent():
+    plan = {"id": 9, "price": 100, "priceTo": 140, "billingCycle": "monthly"}
+    assert catalog.buy_cost(plan, {"addedCost": 10, "pricePercentBp": 2000}) == 130
+    assert catalog.buy_cost(plan, {"addedCost": 10, "exactPrices": {"9": 90}}) == 100
+    assert catalog.buy_cost({**plan, "id": 8}, {"addedCost": 10, "exactPrices": {"9": 90},
+                                               "pricePercentBp": 2000}) == 130
+    p150 = {"id": 7, "price": 150, "priceTo": 150, "billingCycle": "monthly"}
+    assert catalog.buy_cost(p150, {"addedCost": 2, "pricePercentBp": 2500}) == 190  # 187.5 -> 188 + 2
+    assert catalog.node_cycle_price({"id": 5, "price": 150}, {"exactPrices": {5: 88}}) == 88
+    assert catalog.node_cycle_price({"id": 5, "price": 150}, {"pricePercentBp": 0}) == 150
+    assert catalog.node_cycle_price({"id": 5, "price": 150}, {"pricePercentBp": -100000}) == 0
+    assert catalog.node_cycle_price({"id": 5, "price": 150}, {}) is None
+    assert catalog.node_cycle_price({"id": 5, "price": 150}, None) is None
+
+
+def test_plan_change_estimate_uses_server_node_prices_and_next_renewal_price(monkeypatch):
+    import types
+    monkeypatch.setattr(catalog, "time", types.SimpleNamespace(time=lambda: 1_000_000.0))
+    expires = datetime.fromtimestamp(1_000_000 + 15 * 86400, timezone.utc).isoformat().replace("+00:00", "Z")
+    past = datetime.fromtimestamp(1_000_000 - 3600, timezone.utc).isoformat().replace("+00:00", "Z")
+    future = datetime.fromtimestamp(1_000_000 + 3600, timezone.utc).isoformat().replace("+00:00", "Z")
+    cur_plan = {"id": 1, "price": 100, "priceTo": 100, "billingCycle": "monthly"}
+    new_plan = {"id": 3, "price": 150, "priceFrom": 120, "priceTo": 160, "billingCycle": "monthly"}
+    server = {"expiresAt": expires, "renewalPrice": 100, "plan": cur_plan, "node": {"id": 9}}
+    node = {"id": 9, "exactPrices": {"3": 120}}
+    assert catalog.plan_change_estimate(server, new_plan, node) == 10.0
+    assert catalog.plan_change_estimate(server, new_plan, None) == 30.0
+    assert catalog.plan_change_estimate(server, new_plan, {"id": 9, "pricePercentBp": -2000}) == 10.0
+    # A due, lower next renewal price sets the current daily rate.
+    lower = {**server, "nextRenewalPrice": 90, "nextRenewalPriceFrom": past}
+    assert catalog.plan_change_estimate(lower, new_plan, node) == 15.0
+    future_next = {**server, "nextRenewalPrice": 90, "nextRenewalPriceFrom": future}
+    assert catalog.plan_change_estimate(future_next, new_plan, node) == 10.0
+    higher = {**server, "nextRenewalPrice": 110, "nextRenewalPriceFrom": past}
+    assert catalog.plan_change_estimate(higher, new_plan, node) == 10.0
+    assert catalog.plan_change_estimate(server, {**new_plan, "price": 100, "priceTo": 100}, None) == 0.0
+
+
+def test_a_customer_plan_change_uses_the_nodes_exact_price_and_sends_expected_total(fake):
+    c = signed_in("nodeplan@example.com")
+    sid = buy_a_server(c, fake, "nodeplan")
+    _plan_server(fake, sid)
+    fake.servers[sid].update(node={"id": 9}, renewalPrice=100)
+    fake.nodes = [{"id": 9, "name": "eu", "panelId": 1, "tier": "basic", "sellable": True,
+                   "exactPrices": {"3": 120}}]
+    csrf = csrf_of(c)
+    r = c.post(f"/servers/{sid}/plan", data={"csrf": csrf, "new_plan_id": "3"})
+    oid = int(r.headers["location"].rsplit("/", 1)[1])
+    with starter.closing(starter.db()) as d:
+        o = d.execute("SELECT price, body FROM orders WHERE id = ?", (oid,)).fetchone()
+    assert json.loads(o["body"]) == {"newPlanId": 3, "newPlanName": "Starter Plus", "expectedTotal": 10.0}
+    assert o["price"] == 13.0
+    c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    call = [x for x in fake.calls if x[0] == "POST" and x[1] == f"/servers/{sid}/plan"][-1]
+    assert call[2] == {"newPlanId": 3, "expectedTotal": 10.0}
+
+
+def test_retiring_plans_are_off_sale_everywhere(fake, monkeypatch):
+    retiring = {"id": 7, "name": "Going Away", "tier": "basic", "panelId": 1, "planType": "server",
+                "price": 100, "priceTo": 100, "memory": 1024, "billingCycle": "monthly",
+                "retireAt": "2027-01-01T00:00:00Z"}
+    PLANS.append(retiring)
+    try:
+        assert [p["id"] for p in catalog.catalog()[0]] == [1, 3, 4]
+        assert catalog.compatible_problem(retiring, {"panelId": 1},
+                                          {"panelId": 1, "tier": "basic", "sellable": True}) == \
+            "This plan is no longer sold. Please choose another."
+        c = signed_in("retire@example.com")
+        assert '<option value="7">' not in c.get("/order").text
+        admin = admin_client(monkeypatch)
+        assert '<option value="7">' not in admin.get("/shop/buy").text
+        csrf = csrf_of(c)
+        r = c.post("/order", data={"csrf": csrf, "name": "bot", "plan_id": 7, "egg_id": 1, "node_id": 1})
+        assert r.status_code == 400
+        with starter.closing(starter.db()) as d:
+            assert not d.execute("SELECT 1 FROM orders WHERE user_id = (SELECT id FROM users WHERE email = ?)",
+                                 ("retire@example.com",)).fetchone()
+    finally:
+        PLANS.remove(retiring)
+
+
+def test_the_server_page_links_its_orders(fake):
+    c = signed_in("srvorders@example.com")
+    sid = buy_a_server(c, fake, "orderbot")
+    with starter.closing(starter.db()) as d:
+        oid = d.execute("SELECT id FROM orders WHERE server_id = ? ORDER BY id DESC LIMIT 1",
+                        (sid,)).fetchone()[0]
+    page = c.get(f"/servers/{sid}").text
+    assert f'href="/orders/{oid}"' in page and f"#{oid} buy · done" in page
+    _plan_server(fake, sid)
+    r = c.post(f"/servers/{sid}/plan", data={"csrf": csrf_of(c), "new_plan_id": "3"})
+    plan_oid = int(r.headers["location"].rsplit("/", 1)[1])
+    page = c.get(f"/servers/{sid}").text
+    assert f'href="/orders/{plan_oid}"' in page and f"#{plan_oid} plan · unpaid" in page
+
+
+def test_a_customer_chooses_cycles_on_the_order_page(fake):
+    c = signed_in("cycles@example.com")
+    page = c.get("/order").text
+    assert 'name="cycles"' in page and 'max="100"' in page
+    csrf = csrf_of(c)
+    for bad in ("0", "101", "-1"):
+        r = c.post("/order", data={"csrf": csrf, "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 1,
+                                   "cycles": bad})
+        assert r.status_code == 400 and "Cycles must be between 1 and 100." in r.text
+    with starter.closing(starter.db()) as d:
+        assert not d.execute("SELECT 1 FROM orders WHERE user_id = (SELECT id FROM users WHERE email = ?)",
+                             ("cycles@example.com",)).fetchone()
+    r = c.post("/order", data={"csrf": csrf, "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 1,
+                               "cycles": 3})
+    oid = int(r.headers["location"].rsplit("/", 1)[1])
+    with starter.closing(starter.db()) as d:
+        o = d.execute("SELECT price, body FROM orders WHERE id = ?", (oid,)).fetchone()
+    assert json.loads(o["body"])["cycles"] == 3
+    assert json.loads(o["body"])["expectedTotal"] == 300.0
+    assert o["price"] == 390.0
+    page = c.get(f"/orders/{oid}").text
+    assert "390.00" in page and "3 cycles" in page
+    c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    buy = [x for x in fake.calls if x[0] == "POST" and x[1].endswith("/servers")][-1]
+    assert buy[2]["cycles"] == 3 and buy[2]["expectedTotal"] == 300.0
