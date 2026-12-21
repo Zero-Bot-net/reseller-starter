@@ -1579,3 +1579,17 @@ def test_shop_buy_refuses_an_incompatible_egg_or_node(fake, monkeypatch):
     assert r.status_code == 303 and "error=" in r.headers["location"]
     assert "does not match the plan" in c.get(r.headers["location"]).text
     assert not [x for x in fake.calls if x[0] == "POST" and x[1].endswith("/servers")]
+
+
+def test_a_zero_bot_failure_on_a_page_is_a_502_with_its_message(fake):
+    c = signed_in("down@example.com")
+    sid = buy_a_server(c, fake, "downbot")
+    fake.fail_route[("GET", "/plans")] = zb.ZBError(502, "Bad gateway")
+    r = c.get("/order")
+    assert r.status_code == 502 and "Zero-Bot did not answer: Bad gateway" in r.text
+    fake.fail_route[("GET", f"/servers/{sid}")] = zb.ZBError(503, "Service unavailable")
+    r = c.get(f"/servers/{sid}")
+    assert r.status_code == 502 and "Zero-Bot did not answer: Service unavailable" in r.text
+    fake.fail_route[("GET", "/plans")] = httpx.ConnectTimeout("timeout")
+    r = c.get("/order")
+    assert r.status_code == 502 and r.text == "Zero-Bot did not answer. Try again in a moment."
