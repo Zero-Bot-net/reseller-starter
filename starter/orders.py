@@ -94,7 +94,7 @@ def fulfil(oid: int):
             return
         _fulfil(o)
     # After the order is saved: one connection writes at a time in SQLite.
-    if o["kind"] == "renew":
+    if o["kind"] in ("renew", "plan"):
         try:
             servers.refresh_server(o["server_id"])
         except Exception as e:  # noqa: BLE001 - the sync catches up
@@ -110,6 +110,12 @@ def _fulfil(o):
                 c.execute("UPDATE orders SET status = 'done', server_id = ? WHERE id = ?", (row["id"], oid))
                 c.commit()
                 servers.store_server(row)
+            elif o["kind"] == "plan":
+                # No expectedTotal: the estimate is prorated with plan-level
+                # prices and a small difference can refuse a valid change.
+                zb.call("POST", f"/servers/{o['server_id']}/plan", {"newPlanId": body["newPlanId"]},
+                        idempotency_key=o["idem_key"])
+                c.execute("UPDATE orders SET status = 'done' WHERE id = ?", (oid,))
             else:
                 zb.call("POST", f"/servers/{o['server_id']}/renew", body, idempotency_key=o["idem_key"])
                 c.execute("UPDATE orders SET status = 'done' WHERE id = ?", (oid,))

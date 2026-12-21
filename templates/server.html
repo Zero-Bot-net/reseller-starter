@@ -44,4 +44,19 @@
   </div>
   <p class="muted">Suspend switches the server off on the panel (only this shop can switch it back on; a renewal leaves it off).</p>
 </div>
+
+{% if plans %}
+<div class="card">
+  <h2>Change plan</h2>
+  <form method="post" action="/servers/{{ s.id }}/plan">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label for="new_plan_id">New plan</label>
+    <select id="new_plan_id" name="new_plan_id" required>
+      {% for p in plans %}<option value="{{ p.id }}">{{ p.name }} · {{ p.billingCycle }}{% if p.changePrice is none %} · price shown after renewal{% else %} · {{ "%.2f"|format(p.changePrice) }}{% endif %}</option>{% endfor %}
+    </select>
+    <p><button>Change plan (pay the difference)</button></p>
+  </form>
+  <p class="muted">Estimated: Zero-Bot charges the prorated difference in daily rate for the days left; a downgrade costs nothing and refunds nothing.</p>
+</div>
+{% endif %}
 {% endblock %}

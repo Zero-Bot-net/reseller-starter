@@ -87,6 +87,17 @@ def renew(request: Request, server_id: int, csrf: str = Form(...)):
     return RedirectResponse(f"/orders/{oid}", status_code=303)
 
 
+def _plan_options(server: dict) -> list[dict]:
+    """The plans this server may move to, each with what the change costs
+    this shop over the days left and the customer's price of it."""
+    plans = catalog.catalog()[0]
+    out = []
+    for p in catalog.plan_change_options(server, plans):
+        est = catalog.plan_change_estimate(server, p)
+        out.append({**p, "change": est, "changePrice": catalog.your_price(est) if est is not None else None})
+    return out
+
+
 @router.get("/servers/{server_id}", response_class=HTMLResponse)
 def server_page(request: Request, server_id: int):
     user, go = web.need_user(request)
@@ -97,8 +108,31 @@ def server_page(request: Request, server_id: int):
         return PlainTextResponse("No such server.", status_code=404)
     return web.page(request, "server.html", s=server,
                     suspend_reason=SUSPEND_REASONS.get(server.get("suspendSource") or "", "switched off"),
-                    renew_price=catalog.your_price(catalog.renew_cost(server)),
+                    renew_price=catalog.your_price(catalog.renew_cost(server)), plans=_plan_options(server),
                     ok=request.query_params.get("ok", ""), error=request.query_params.get("error", ""))
+
+
+@router.post("/servers/{server_id}/plan")
+def change_plan(request: Request, server_id: int, csrf: str = Form(...), new_plan_id: str = Form(...)):
+    user, go = web.need_user(request, csrf)
+    if go:
+        return go
+    server = servers.owned_server(user, server_id)
+    if not server:
+        return PlainTextResponse("No such server.", status_code=404)
+    try:
+        wanted = int(new_plan_id)
+    except ValueError:
+        wanted = 0
+    plan = next((p for p in catalog.plan_change_options(server, catalog.catalog()[0]) if p["id"] == wanted), None)
+    if not plan:
+        return PlainTextResponse("No such plan for this server.", status_code=400)
+    estimate = catalog.plan_change_estimate(server, plan)
+    if estimate is None:
+        return PlainTextResponse("This server's term has ended; renew it first, then change the plan.", status_code=400)
+    oid = orders.new_order(user, "plan", {"newPlanId": plan["id"], "newPlanName": plan["name"]},
+                           catalog.your_price(estimate), server_id)
+    return RedirectResponse(f"/orders/{oid}", status_code=303)
 
 
 @router.post("/servers/{server_id}/auto-renew")

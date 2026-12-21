@@ -18,9 +18,23 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import app as starter  # noqa: E402
 import zb  # noqa: E402
+from starter import catalog  # noqa: E402
 
 
 _ids = iter(range(500, 10_000))
+
+PLANS = [
+    {"id": 1, "name": "Starter", "tier": "basic", "panelId": 1, "planType": "server", "price": 100, "priceTo": 100,
+     "memory": 1024, "billingCycle": "monthly"},
+    {"id": 2, "name": "Big", "tier": "premium", "panelId": 1, "planType": "server", "price": 500, "priceTo": 500,
+     "memory": 8192, "billingCycle": "monthly"},
+    {"id": 3, "name": "Starter Plus", "tier": "basic", "panelId": 1, "planType": "server", "price": 150, "priceTo": 160,
+     "memory": 2048, "billingCycle": "monthly"},
+    {"id": 4, "name": "Elsewhere", "tier": "basic", "panelId": 2, "planType": "server", "price": 120, "priceTo": 120,
+     "memory": 1024, "billingCycle": "monthly"},
+    {"id": 5, "name": "App", "tier": "basic", "panelId": 1, "planType": "app", "price": 110, "priceTo": 110,
+     "memory": 512, "billingCycle": "monthly"},
+]
 
 
 class FakeZB:
@@ -53,7 +67,8 @@ class FakeZB:
         if method == "POST" and path.endswith("/servers"):
             cid = int(path.split("/")[2])
             row = {"id": 900 + len(self.servers), "userId": cid, "name": body["name"], "status": "installing",
-                   "suspended": False, "plan": {"name": "Starter", "price": 100}, "customerPanelUrl": "https://panel.example/s"}
+                   "suspended": False, "suspendSource": "", "autoRenew": False, "identifier": f"srv{len(self.servers)}",
+                   "plan": dict(PLANS[0]), "customerPanelUrl": "https://panel.example/s"}
             self.servers[row["id"]] = row
             return row, {}
         if method == "POST" and path.endswith("/renew"):
@@ -89,9 +104,15 @@ class FakeZB:
             return list(self.servers.values()), {}
         if (method, path) == ("GET", "/me"):
             return {"tenant": {"allowedTiers": "basic"}}, {}
+        if method == "POST" and path.endswith("/plan"):
+            sid = int(path.split("/")[2])
+            if sid not in self.servers:
+                raise zb.ZBError(404, "Server not found")
+            plan = next(p for p in PLANS if p["id"] == body["newPlanId"])
+            self.servers[sid]["plan"] = dict(plan)
+            return {"message": "Plan changed"}, {}
         if (method, path) == ("GET", "/plans"):
-            return {"data": [{"id": 1, "name": "Starter", "tier": "basic", "price": 100, "memory": 1024, "billingCycle": "monthly"},
-                             {"id": 2, "name": "Big", "tier": "premium", "price": 500, "memory": 8192, "billingCycle": "monthly"}]}, {}
+            return {"data": [dict(p) for p in PLANS]}, {}
         if (method, path) in (("GET", "/eggs"), ("GET", "/nodes")):
             return {"data": [{"id": 1, "name": "x"}]}, {}
         raise AssertionError(f"unexpected {method} {path}")
@@ -471,3 +492,97 @@ def test_home_links_to_the_server_page(fake):
     page = c.get("/").text
     assert f'href="/servers/{sid}"' in page and '>Manage</a>' in page
     assert f'action="/servers/{sid}/renew"' in page
+
+
+def test_plan_change_estimate_prorates_the_daily_difference(monkeypatch):
+    import types
+    monkeypatch.setattr(catalog, "time", types.SimpleNamespace(time=lambda: 1_000_000.0))
+    expires = datetime.fromtimestamp(1_000_000 + 30 * 86400, timezone.utc).isoformat().replace("+00:00", "Z")
+    server = {"expiresAt": expires, "renewalPrice": 120, "plan": {"price": 100, "priceTo": 140, "billingCycle": "monthly"}}
+    new_plan = {"price": 150, "priceTo": 160, "billingCycle": "monthly"}
+    assert catalog.plan_change_estimate(server, new_plan) == 40.0  # (160 - 120) for a full 30 days
+    # Without renewalPrice the plan's dearest price is the base.
+    assert catalog.plan_change_estimate({**server, "renewalPrice": 0}, new_plan) == 20.0
+    # A downgrade costs nothing (and refunds nothing).
+    assert catalog.plan_change_estimate(server, {"price": 60, "billingCycle": "monthly"}) == 0.0
+    # Different cycles are compared by daily rate.
+    yearly = {"expiresAt": expires, "plan": {"price": 365, "billingCycle": "yearly"}}
+    assert catalog.plan_change_estimate(yearly, {"price": 60, "billingCycle": "monthly"}) == 30.0
+    # Half the days left: half the difference.
+    half = datetime.fromtimestamp(1_000_000 + 15 * 86400, timezone.utc).isoformat().replace("+00:00", "Z")
+    assert catalog.plan_change_estimate({**server, "expiresAt": half}, new_plan) == 20.0
+    # No term, an ended term, or an unreadable one: None.
+    past = datetime.fromtimestamp(1_000_000 - 60, timezone.utc).isoformat().replace("+00:00", "Z")
+    assert catalog.plan_change_estimate({**server, "expiresAt": past}, new_plan) is None
+    assert catalog.plan_change_estimate({**server, "expiresAt": None}, new_plan) is None
+    assert catalog.plan_change_estimate({**server, "expiresAt": "soon"}, new_plan) is None
+    assert catalog.plan_change_estimate({k: v for k, v in server.items() if k != "expiresAt"}, new_plan) is None
+
+
+def _plan_server(fake, sid, days=15):
+    fake.servers[sid].update(status="running", renewalPrice=100, plan=dict(PLANS[0]),
+                             expiresAt=(datetime.now(timezone.utc) + timedelta(days=days)).isoformat().replace("+00:00", "Z"))
+
+
+def test_the_server_page_offers_only_plans_of_its_tier_and_panel(fake):
+    c = signed_in("plans@example.com")
+    sid = buy_a_server(c, fake, "planbot")
+    _plan_server(fake, sid)
+    page = c.get(f"/servers/{sid}").text
+    assert f'action="/servers/{sid}/plan"' in page
+    assert '<option value="3">' in page  # Starter Plus: same tier, panel and type
+    assert '<option value="1">' not in page  # its current plan
+    assert '<option value="2">' not in page  # premium tier, not ours
+    assert '<option value="4">' not in page  # another panel
+    assert '<option value="5">' not in page  # another plan type
+    assert "Estimated: Zero-Bot charges the prorated difference in daily rate" in page
+    # No term yet: no estimate, and the form still shows the plan without a price.
+    fake.servers[sid].pop("expiresAt")
+    page = c.get(f"/servers/{sid}").text
+    assert '<option value="3">' in page and "price shown after renewal" in page
+
+
+def test_changing_the_plan_is_a_paid_order_done_once(fake):
+    c = signed_in("planbuy@example.com")
+    sid = buy_a_server(c, fake, "planbuy")
+    _plan_server(fake, sid)
+    csrf = csrf_of(c)
+    r = c.post(f"/servers/{sid}/plan", data={"csrf": csrf, "new_plan_id": "3"})
+    assert r.status_code == 303 and r.headers["location"].startswith("/orders/")
+    oid = int(r.headers["location"].rsplit("/", 1)[1])
+    pay = c.get(f"/orders/{oid}").text
+    assert "Change plan: Starter Plus on server #" in pay and str(sid) in pay
+    with starter.closing(starter.db()) as d:
+        o = d.execute("SELECT kind, status, price, body FROM orders WHERE id = ?", (oid,)).fetchone()
+    assert o["kind"] == "plan" and o["status"] == "unpaid"
+    assert json.loads(o["body"]) == {"newPlanId": 3, "newPlanName": "Starter Plus"}
+    assert 0 < o["price"] < 40  # the prorated difference of ~15 days, marked up
+    assert f"{o['price']:.2f}" in pay
+    c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    assert "Done." in c.get(f"/orders/{oid}").text and "Its plan has been changed." in c.get(f"/orders/{oid}").text
+    plan_calls = [x for x in fake.calls if x[0] == "POST" and x[1] == f"/servers/{sid}/plan"]
+    assert len(plan_calls) == 1
+    assert plan_calls[0][2] == {"newPlanId": 3}  # no expectedTotal, no extra fields
+    assert plan_calls[0][3].startswith("plan-")
+    # The cache was refreshed after fulfilment: the page shows the new plan.
+    assert "Starter Plus" in c.get(f"/servers/{sid}").text
+    starter.sync_once()
+    assert len([x for x in fake.calls if x[1] == f"/servers/{sid}/plan"]) == 1
+
+
+def test_a_plan_change_must_be_an_allowed_plan_of_a_live_term(fake):
+    c = signed_in("planbad@example.com")
+    sid = buy_a_server(c, fake, "badplan")
+    _plan_server(fake, sid)
+    csrf = csrf_of(c)
+    for bad in ("1", "2", "4", "5", "99", "nope"):
+        r = c.post(f"/servers/{sid}/plan", data={"csrf": csrf, "new_plan_id": bad})
+        assert r.status_code == 400, bad
+    assert not [x for x in fake.calls if x[1] == f"/servers/{sid}/plan"]
+    other = signed_in("planother@example.com")
+    r = other.post(f"/servers/{sid}/plan", data={"csrf": csrf_of(other), "new_plan_id": "3"})
+    assert r.status_code == 404
+    # An ended term cannot be changed: renew first.
+    fake.servers[sid]["expiresAt"] = "2001-01-01T00:00:00Z"
+    r = c.post(f"/servers/{sid}/plan", data={"csrf": csrf, "new_plan_id": "3"})
+    assert r.status_code == 400 and "renew it first" in r.text

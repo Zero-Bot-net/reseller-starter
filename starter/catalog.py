@@ -1,6 +1,8 @@
 """What this shop sells, and what Zero-Bot charges your wallet for it."""
 
 import math
+import time
+from datetime import datetime
 
 import zb
 
@@ -65,3 +67,48 @@ def renew_cost(server: dict) -> float:
 
 def your_price(cost: float) -> float:
     return round(cost * MARKUP, 2)
+
+
+def plan_change_options(server: dict, plans: list[dict]) -> list[dict]:
+    """The plans this server may move to, by the reseller API's rule: same
+    tier (lowercased), the same panel when both name one, the same plan
+    type, and not its current plan."""
+    cur = server.get("plan") or {}
+    tier = (cur.get("tier") or "").lower()
+    ptype = cur.get("planType") or "server"
+    out = []
+    for p in plans:
+        if p.get("id") == cur.get("id"):
+            continue
+        if (p.get("tier") or "").lower() != tier:
+            continue
+        if cur.get("panelId") is not None and p.get("panelId") is not None and p["panelId"] != cur["panelId"]:
+            continue
+        if (p.get("planType") or "server") != ptype:
+            continue
+        out.append(p)
+    return out
+
+
+def plan_change_estimate(server: dict, new_plan: dict) -> float | None:
+    """The most Zero-Bot charges your wallet now to move server to
+    new_plan: the difference in daily rate between the two plans over the
+    days left. A downgrade costs nothing and refunds nothing (0.0). None
+    when the server has no term or its term has ended (renew it first)."""
+    raw = server.get("expiresAt")
+    if not raw:
+        return None
+    try:
+        expires = datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()  # noqa: FURB162 - 3.10
+    except ValueError:
+        return None
+    remaining = (expires - time.time()) / 86400
+    if remaining <= 0:
+        return None
+    cur_plan = server.get("plan") or {}
+    cur_base = float(server.get("renewalPrice") or 0) or max(float(cur_plan.get("price") or 0),
+                                                             float(cur_plan.get("priceTo") or 0))
+    new_base = max(float(new_plan.get("priceTo") or 0), float(new_plan.get("price") or 0))
+    cur_days = cycle_days(cur_plan.get("billingCycle"))
+    new_days = cycle_days(new_plan.get("billingCycle"))
+    return up_to_cent(max(0.0, (new_base / new_days - cur_base / cur_days) * remaining))
