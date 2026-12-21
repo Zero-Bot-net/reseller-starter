@@ -115,16 +115,16 @@ def test_signup_makes_the_customer_and_the_catalog_keeps_its_tiers(fake):
 def test_a_signup_whose_account_was_not_saved_can_sign_up_again(fake, monkeypatch):
     """The Zero-Bot customer was made, then the local save failed: the next
     signup with the email takes that customer instead of meeting a 409."""
-    real = starter.hash_password
+    real = starter.auth.hash_password
 
     def locked(pw):
         raise starter.sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr(starter, "hash_password", locked)
+    monkeypatch.setattr(starter.auth, "hash_password", locked)
     with pytest.raises(starter.sqlite3.OperationalError):
         TestClient(starter.app).post("/signup", data={"email": "orphan@example.com", "username": "orphan", "first_name": "A",
                                                       "last_name": "B", "password": "correct horse battery"})
-    monkeypatch.setattr(starter, "hash_password", real)
+    monkeypatch.setattr(starter.auth, "hash_password", real)
     orphan_id = fake.customers[-1]["id"]
     signed_in("orphan@example.com")
     with starter.closing(starter.db()) as d:
@@ -316,7 +316,7 @@ def test_a_webhook_does_its_blocking_work_off_the_event_loop(fake, monkeypatch):
             where.append("event loop")
         except RuntimeError:
             where.append("worker thread")
-    monkeypatch.setattr(starter, "refresh_server", refresh)
+    monkeypatch.setattr(starter.servers, "refresh_server", refresh)
     body = json.dumps({"id": 43, "type": "server.renewed", "data": {"serverId": 5}}).encode()
     t = int(time.time())
     sig = "t=%d,v1=%s" % (t, hmac.new(b"whsec_test", f"{t}.".encode() + body, hashlib.sha256).hexdigest())

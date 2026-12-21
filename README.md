@@ -4,7 +4,7 @@ A small billing site built on the [Zero-Bot](https://zero-bot.net) reseller API.
 your prices, and sell Zero-Bot servers under your own name. Your customers sign in to **your** site and never see
 Zero-Bot.
 
-Python 3.10+, FastAPI, SQLite. One file of app code (`app.py`), one small API client (`zb.py`), plain HTML templates.
+Python 3.10+, FastAPI, SQLite. Small feature modules under `starter/`, one small API client (`zb.py`), plain HTML templates.
 
 > **API version.** This starter uses the reseller API **v1** (`/api/reseller/v1`): webhooks, wallet history
 > (`/transactions`), key scopes, the daily spending cap and `renewalCost`. v1 is being rolled out. If your account
@@ -29,7 +29,7 @@ Keep these when you change it:
 
 ## What is yours to write
 
-- **Payments.** `pay_stub` in `app.py` only pretends, and only with `STUB_PAYMENTS=1`. Mark an order paid from your
+- **Payments.** `pay_stub` in `starter/orders.py` only pretends, and only with `STUB_PAYMENTS=1`. Mark an order paid from your
   provider's own confirmation (its webhook or a verified callback), never from what the customer's browser says.
 - **Prices.** `MARKUP` (30% by default), `buy_cost`, `renew_cost`. The markup is on the most Zero-Bot can charge your
   wallet, not on the list price: the dearest location's price (`priceTo`), the node's surcharge, and a server's own
@@ -104,10 +104,24 @@ and acted on once.
 ## Files
 
 ```
-app.py            the site: accounts, orders, panel sign-in, webhooks, sync
-zb.py             the API client and the webhook signature check
-templates/        the pages
-test_starter.py   tests against a fake API
+app.py                entry point: `uvicorn app:app`
+zb.py                 the API client and the webhook signature check
+starter/server.py     builds the FastAPI app from the route modules
+starter/config.py     env settings
+starter/db.py         SQLite schema, connection and clock
+starter/auth.py       passwords, sessions, Zero-Bot customers
+starter/web.py        pages, safe redirects, CSRF check
+starter/catalog.py    catalog, pricing and markup
+starter/servers.py    the cached servers
+starter/orders.py     orders, payment stub, fulfilment and retries
+starter/sync.py       the periodic full sync
+starter/routes/       one module per feature:
+  auth.py             signup, login, logout
+  panel.py            /sso/panel
+  shop.py             home, order, pay, renew
+  webhooks.py         /webhooks/zero-bot
+templates/            the pages
+test_starter.py       tests against a fake API
 ```
 
 ## API reference

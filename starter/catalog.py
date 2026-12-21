@@ -1,0 +1,67 @@
+"""What this shop sells, and what Zero-Bot charges your wallet for it."""
+
+import math
+
+import zb
+
+# What Zero-Bot charges your wallet depends on where the server runs: a
+# location can price a plan above its list price, a node can add a monthly
+# surcharge, and a server renews at its own recorded price. So your price
+# is a markup on the most Zero-Bot can charge, never on the list price,
+# and that most is sent as expectedTotal: if Zero-Bot would charge more
+# (a price changed), it refuses (409) instead, and nothing is taken.
+MARKUP = 1.3  # 30% on top. Change it.
+
+CYCLE_DAYS = {"weekly": 7, "15days": 15, "monthly": 30, "quarterly": 90, "semiannual": 180, "yearly": 365}
+CYCLE_ALIASES = {"3months": "quarterly", "3month": "quarterly", "6months": "semiannual", "6month": "semiannual",
+                 "semi-annual": "semiannual", "semiannually": "semiannual", "biannual": "semiannual",
+                 "annual": "yearly", "annually": "yearly", "1year": "yearly", "15day": "15days",
+                 "fortnightly": "15days"}
+
+
+def catalog():
+    """What this shop sells: the plans of the tiers it may sell, and where."""
+    me = zb.get("/me")
+    allowed = {t.strip() for t in (me["tenant"].get("allowedTiers") or "").split(",") if t.strip()}
+    plans = [p for p in zb.get("/plans").get("data", []) if not allowed or p.get("tier") in allowed]
+    return plans, zb.get("/eggs").get("data", []), zb.get("/nodes").get("data", [])
+
+
+def cycle_days(cycle: str) -> int:
+    c = (cycle or "").lower()
+    return CYCLE_DAYS.get(CYCLE_ALIASES.get(c, c), 30)  # Zero-Bot reads an unknown cycle as monthly
+
+
+def up_to_cent(x: float) -> float:
+    return math.ceil(round(x * 100, 6)) / 100
+
+
+def surcharge(monthly: float, cycle: str) -> float:
+    """A monthly surcharge for one cycle, as Zero-Bot prorates it."""
+    return float(monthly or 0) * cycle_days(cycle) / 30
+
+
+def buy_cost(plan: dict, node: dict | None) -> float:
+    """The most one cycle of plan on node costs your wallet: the dearest
+    location's price (priceTo, or preorderTo for a pre-order) plus the
+    node's surcharge."""
+    base = max(float(plan.get("priceTo") or plan.get("price") or 0), float(plan.get("preorderTo") or 0))
+    return up_to_cent(base + surcharge((node or {}).get("addedCost"), plan.get("billingCycle")))
+
+
+def renew_cost(server: dict) -> float:
+    """What one renewal of server costs your wallet: renewalCost, as Zero-Bot
+    works it out and charges it. Without it (an older API), its own renewal
+    price, else the plan's, plus the node's surcharge and the server's extra;
+    the plan's list price can be short of where the server runs, and then
+    the renewal is refused (409) rather than charged more."""
+    if server.get("renewalCost"):
+        return up_to_cent(float(server["renewalCost"]))
+    plan = server.get("plan") or {}
+    base = float(server.get("renewalPrice") or 0) or float(plan.get("price") or 0)
+    extra = float((server.get("node") or {}).get("addedCost") or 0) + float(server.get("extraRenewalPrice") or 0)
+    return up_to_cent(base + surcharge(extra, plan.get("billingCycle")))
+
+
+def your_price(cost: float) -> float:
+    return round(cost * MARKUP, 2)
