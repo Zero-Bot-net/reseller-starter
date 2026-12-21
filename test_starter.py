@@ -1531,6 +1531,21 @@ def test_an_order_refuses_an_egg_or_node_that_does_not_match_the_plan(fake):
                              ("compat@example.com",)).fetchone()
 
 
+def test_a_customer_renew_uses_a_fresh_server_row_not_the_cache(fake):
+    c = signed_in("fresh@example.com")
+    sid = buy_a_server(c, fake, "freshbot")
+    # The API row changed; this site's cached row is still the old one.
+    fake.servers[sid]["renewalPrice"] = 150
+    csrf = csrf_of(c)
+    r = c.post(f"/servers/{sid}/renew", data={"csrf": csrf})
+    assert r.status_code == 303 and r.headers["location"].startswith("/orders/")
+    oid = r.headers["location"]
+    c.post(oid + "/pay", data={"csrf": csrf})
+    renew = [x for x in fake.calls if x[0] == "POST" and x[1] == f"/servers/{sid}/renew"][-1]
+    assert renew[2] == {"cycles": 1, "expectedTotal": 150}
+    assert "195.00" in c.get(oid).text
+
+
 def test_shop_buy_refuses_an_incompatible_egg_or_node(fake, monkeypatch):
     cid = _admin_customer(fake, "incompat@example.com")
     c = admin_client(monkeypatch)

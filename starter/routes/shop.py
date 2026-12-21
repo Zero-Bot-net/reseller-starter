@@ -83,7 +83,7 @@ def renew(request: Request, server_id: int, csrf: str = Form(...)):
     user, go = web.need_user(request, csrf)
     if go:
         return go
-    mine = next((s for s in servers.my_servers(user) if s["id"] == server_id), None)
+    mine = servers.owned_server(user, server_id)
     if not mine:
         return PlainTextResponse("No such server.", status_code=404)
     cost = catalog.renew_cost(mine)
