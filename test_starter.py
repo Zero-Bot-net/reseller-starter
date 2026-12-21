@@ -67,15 +67,18 @@ class FakeZB:
              "createdAt": "2026-10-29T08:00:00Z"}]
         self.webhook = {"url": "https://shop.example/hooks", "secretSet": True,
                         "events": ["server.installed", "server.renewed", "server.auto_renew_failed",
-                                   "server.expired", "server.deleted", "server.plan_changed", "server.suspended",
-                                   "server.unsuspended", "ping"]}
+                                   "server.expired", "server.deleted", "server.plan_changed",
+                                   "wallet.low_balance", "server.suspended", "server.unsuspended", "ping"]}
         self.deliveries = [
             {"id": 81, "type": "server.renewed", "status": "failed", "attempts": 3, "lastStatus": 500,
              "lastError": "connect timeout", "nextAttemptAt": "2026-11-02T00:00:00Z",
              "createdAt": "2026-11-01T12:00:00Z", "deliveredAt": None},
             {"id": 80, "type": "ping", "status": "delivered", "attempts": 1, "lastStatus": 200,
              "lastError": "", "nextAttemptAt": None, "createdAt": "2026-11-01T11:00:00Z",
-             "deliveredAt": "2026-11-01T11:00:01Z"}]
+             "deliveredAt": "2026-11-01T11:00:01Z"},
+            {"id": 79, "type": "ping", "status": "pending", "attempts": 0, "lastStatus": 0,
+             "lastError": "", "nextAttemptAt": "2026-11-02T01:00:00Z", "createdAt": "2026-11-02T00:00:00Z",
+             "deliveredAt": None}]
         self.panel_domain = {"host": "", "status": "", "checkedAt": None, "cname": "panels.zero-bot.net",
                              "proofUrl": ""}
 
@@ -504,6 +507,18 @@ def test_webhook_is_verified_and_acted_on_once(fake):
     assert len([x for x in fake.calls if x[1] == "/servers/777"]) == 1
 
 
+def test_a_malformed_webhook_body_is_refused_and_not_marked_seen(fake):
+    raw = b"{not json"
+    t = int(time.time())
+    sig = "t=%d,v1=%s" % (t, hmac.new(b"whsec_test", f"{t}.".encode() + raw, hashlib.sha256).hexdigest())
+    c = TestClient(starter.app)
+    r = c.post("/webhooks/zero-bot", content=raw, headers={"Webhook-Signature": sig, "Webhook-Id": "49"})
+    assert r.status_code == 400 and r.text == "bad body"
+    # The same event id sent again with a good body is still acted on.
+    assert _post_webhook(49, {"type": "ping", "data": {}}).text == "ok"
+    assert _post_webhook(49, {"type": "ping", "data": {}}).text == "seen"
+
+
 def test_a_webhook_does_its_blocking_work_off_the_event_loop(fake, monkeypatch):
     import asyncio
     where = []
@@ -825,9 +840,13 @@ def test_an_account_edit_the_api_refuses_is_shown_back(fake):
 def test_an_account_email_taken_here_is_refused_locally(fake):
     a = signed_in("collide1@example.com")
     signed_in("collide2@example.com")
-    r = a.post("/account", data={"csrf": csrf_of(a), "email": "collide2@example.com", "username": "collide1",
+    csrf = csrf_of(a)
+    fake.calls.clear()
+    r = a.post("/account", data={"csrf": csrf, "email": "collide2@example.com", "username": "collide1",
                                  "first_name": "A", "last_name": "B"})
     assert r.status_code == 200 and "That email has an account; sign in." in r.text
+    # Zero-Bot is not touched when the local login already uses that email.
+    assert not [x for x in fake.calls if x[0] == "PATCH" and x[1].startswith("/customers/")]
 
 
 def _post_webhook(event_id, payload):
@@ -987,6 +1006,25 @@ def test_shop_customers_lists_marks_local_accounts_and_suspends(fake, monkeypatc
     assert "Customer is held by support." in c.get(r.headers["location"]).text
 
 
+def test_shop_suspend_partial_panel_failure_still_signs_the_customer_out(fake, monkeypatch):
+    signed_in("part@example.com")
+    cid = customer_id_of("part@example.com")
+    c = admin_client(monkeypatch)
+    token = admin_csrf(c)
+    with starter.closing(starter.db()) as d:
+        uid = d.execute("SELECT id FROM users WHERE zb_customer_id = ?", (cid,)).fetchone()[0]
+        assert d.execute("SELECT 1 FROM sessions WHERE user_id = ?", (uid,)).fetchone()
+    fake.fail_route[("POST", f"/customers/{cid}/suspend")] = zb.ZBError(
+        502, "The customer is suspended, but the panel did not switch off every server. Suspend again to retry.")
+    r = c.post(f"/shop/customers/{cid}/suspend", data={"csrf_admin": token})
+    assert r.status_code == 303 and "error=" in r.headers["location"]
+    page = c.get(r.headers["location"]).text
+    assert 'class="error"' in page and "did not switch off every server" in page
+    with starter.closing(starter.db()) as d:
+        assert not d.execute("SELECT 1 FROM sessions WHERE user_id = ?", (uid,)).fetchone()
+        assert d.execute("SELECT 1 FROM users WHERE zb_customer_id = ?", (cid,)).fetchone()
+
+
 def test_shop_admin_invite_and_delete_clean_up_local_accounts(fake, monkeypatch):
     signed_in("shopdel@example.com")
     cid = customer_id_of("shopdel@example.com")
@@ -1140,10 +1178,14 @@ def test_shop_webhooks_page_test_retry_and_filter(fake, monkeypatch):
     assert page.status_code == 200
     body = page.text
     for want in ("https://shop.example/hooks", "server.installed", "server.auto_renew_failed", "ping",
-                 "connect timeout", "delivered", "failed", "Send again", 'action="/shop/webhooks/test"',
-                 "/shop/webhooks/deliveries/81/retry", "changed in the Zero-Bot dashboard"):
+                 "wallet.low_balance", "connect timeout", "delivered", "failed", "Send again",
+                 'action="/shop/webhooks/test"', "/shop/webhooks/deliveries/81/retry",
+                 "changed in the Zero-Bot dashboard"):
         assert want in body, want
     assert "/shop/webhooks/deliveries/80/retry" not in body
+    # A pending delivery has no last status yet: its cell is blank, not "0".
+    row79 = re.search(r"<tr>\s*<td>79</td>.*?</tr>", body, re.S).group(0)
+    assert re.search(r"<td>pending</td>\s*<td>0</td>\s*<td></td>", row79)
     call = [x for x in fake.calls if x[0] == "GET" and x[1] == "/webhook/deliveries"][-1]
     assert call[4] == {"limit": 50}
     token = re.search(r'name="csrf_admin" value="([^"]+)"', body).group(1)

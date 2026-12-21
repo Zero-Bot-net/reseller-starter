@@ -41,7 +41,7 @@
         <td>{{ d.type or "" }}</td>
         <td>{{ d.status or "" }}</td>
         <td>{{ d.attempts if d.attempts is defined and d.attempts is not none else "" }}</td>
-        <td>{{ d.lastStatus if d.lastStatus is defined and d.lastStatus is not none else "" }}</td>
+        <td>{% if d.lastStatus %}{{ d.lastStatus }}{% endif %}</td>
         <td>{{ d.lastError or "" }}</td>
         <td>{{ (d.nextAttemptAt or "")[:19] }}</td>
         <td>{{ (d.createdAt or "")[:19] }}</td>

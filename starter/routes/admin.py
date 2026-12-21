@@ -101,6 +101,10 @@ def suspend_customer(request: Request, customer_id: int, csrf_admin: str = Form(
     try:
         zb.call("POST", f"/customers/{customer_id}/suspend", {})
     except zb.ZBError as e:
+        # A 502 here says the account is suspended already, only a server's
+        # panel switch-off failed: the customer is still signed out here.
+        if e.status == 502 and "customer is suspended" in e.message.lower():
+            _drop_sessions(customer_id)
         return back("/shop/customers", error=e.message)
     _drop_sessions(customer_id)
     return back("/shop/customers", ok="Customer suspended.")

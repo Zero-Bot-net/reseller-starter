@@ -30,12 +30,21 @@ async def webhook(request: Request):
 def handle_webhook(raw: bytes, signature: str, event_id: str):
     if not zb.verify_webhook(config.WEBHOOK_SECRET, raw, signature):
         return PlainTextResponse("bad signature", status_code=401)
+    # A body that is not a JSON object is refused before the id is kept, so
+    # a retry of the same event with a good body is still acted on.
+    try:
+        event = json.loads(raw)
+    except ValueError:
+        log.warning("webhook %s: bad JSON body", event_id)
+        return PlainTextResponse("bad body", status_code=400)
+    if not isinstance(event, dict):
+        log.warning("webhook %s: body is not a JSON object", event_id)
+        return PlainTextResponse("bad body", status_code=400)
     with closing(db()) as c:
         # A retry carries the same id: act once.
         if c.execute("INSERT OR IGNORE INTO webhook_seen VALUES (?, ?)", (event_id, now())).rowcount == 0:
             return PlainTextResponse("seen")
         c.commit()
-    event = json.loads(raw)
     etype = event.get("type")
     data = event.get("data") or {}
     sid = data.get("serverId")
