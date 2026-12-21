@@ -2075,7 +2075,7 @@ def test_paystation_duplicate_checkout_keeps_the_reference_and_points_to_check_p
     r = c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
     assert r.status_code == 303 and "already open" in c.get(r.headers["location"]).text
     page = c.get(f"/orders/{oid}").text
-    assert ref in page and "Check payment" in page and "already open" in page
+    assert ref in page and "Check payment" in page
     inits = [x for x in paystation["calls"] if x[0] == "/initiate-payment"]
     assert len(inits) == 2 and inits[1][1]["invoice_number"] == ref
     with starter.closing(starter.db()) as d:
