@@ -40,6 +40,25 @@
       <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}"><button>Delete server</button>
     </form>
   </div>
-  <p class="muted">Panel access makes the shop's own Zero-Bot account a subuser on this customer's server. Renewing and plan changes are done by the customer on their own server page (or the Zero-Bot dashboard).</p>
+  <div class="row" style="margin-top:12px">
+    <form method="post" action="/shop/servers/{{ s.id }}/renew" class="row">
+      <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}">
+      <input type="hidden" name="idem_key" value="{{ idem_renew }}">
+      <button>Renew one cycle</button>
+      {% if renew_cost is not none %}<span class="muted">max wallet charge {{ "%.2f"|format(renew_cost) }}</span>{% else %}<span class="muted">cost shown by Zero-Bot when it answers</span>{% endif %}
+    </form>
+    <form method="post" action="/shop/servers/{{ s.id }}/plan" class="row">
+      <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}">
+      <input type="hidden" name="idem_key" value="{{ idem_plan }}">
+      {% if plan_options %}
+      <select name="new_plan_id">
+        {% for p in plan_options %}<option value="{{ p.id }}">{{ p.name }} · {% if p.estimate == 0 %}free{% elif p.estimate is not none %}estimated up to {{ "%.2f"|format(p.estimate) }}{% else %}price shown after renewal{% endif %}</option>{% endfor %}
+      </select>
+      <button>Change plan</button>
+      {% elif plan_error %}<span class="muted">{{ plan_error }}</span>
+      {% else %}<span class="muted">No other plans are available for this server.</span>{% endif %}
+    </form>
+  </div>
+  <p class="muted">Panel access makes the shop's own Zero-Bot account a subuser on this customer's server. Renewing and plan changes here charge the shop's wallet directly through the reseller API (with an Idempotency-Key); the customer can also do them on their own server page.</p>
 </div>
 {% endblock %}

@@ -4,8 +4,8 @@ Every page is behind /shop's Basic auth and refills from the reseller API,
 so it shows what Zero-Bot has now rather than this site's cache. Actions
 change the customer or server on Zero-Bot, then clean up what this site
 kept locally (sessions, the users row, the cached server row). The desk can
-also buy a server for any customer through the reseller API, with an
-Idempotency-Key on every charge.
+also buy a server for any customer and renew or change the plan of a server
+through the reseller API, with an Idempotency-Key on every charge.
 
 Wallet transactions, webhook deliveries and brand / panel-domain settings
 are read or changed here too; anything only the signed-in Zero-Bot dashboard
@@ -261,8 +261,25 @@ def server_page(request: Request, server_id: int):
         if e.status == 404:
             return PlainTextResponse("Server not found.", status_code=404)
         raise
-    return admin_page(request, "shop_server.html", s=row, ok=request.query_params.get("ok", ""),
-                      error=request.query_params.get("error", ""))
+    try:
+        renew_cost = catalog.renew_cost(row)
+    except (TypeError, ValueError):
+        renew_cost = None
+    plan_options, plan_error = [], ""
+    try:
+        plans = catalog.catalog()[0]
+        for p in catalog.plan_change_options(row, plans):
+            plan_options.append({"id": p["id"], "name": p.get("name") or "plan",
+                                 "estimate": catalog.plan_change_estimate(row, p)})
+    except zb.ZBError as e:
+        plan_error = e.message
+    except httpx.HTTPError:
+        plan_error = "Zero-Bot did not answer."
+    return admin_page(request, "shop_server.html", s=row, renew_cost=renew_cost,
+                      plan_options=plan_options, plan_error=plan_error,
+                      idem_renew="panel-renew-" + secrets.token_hex(12),
+                      idem_plan="panel-plan-" + secrets.token_hex(12),
+                      ok=request.query_params.get("ok", ""), error=request.query_params.get("error", ""))
 
 
 @router.post("/servers/{server_id}/suspend")
@@ -328,6 +345,55 @@ def delete_server(request: Request, server_id: int, csrf_admin: str = Form("")):
         return back(f"/shop/servers/{server_id}", error=e.message)
     servers.remove_server(server_id)
     return back("/shop/servers", ok="Server deleted.")
+
+
+@router.post("/servers/{server_id}/renew")
+def renew_server(request: Request, server_id: int, csrf_admin: str = Form(""), idem_key: str = Form("")):
+    go = check_csrf(request, csrf_admin)
+    if go:
+        return go
+    try:
+        row = zb.get(f"/servers/{server_id}")
+    except zb.ZBError as e:
+        return back(f"/shop/servers/{server_id}", error=e.message)
+    except httpx.HTTPError:
+        return _no_answer()
+    cost = catalog.renew_cost(row)
+    key = idem_key.strip() or ("panel-renew-" + secrets.token_hex(12))
+    try:
+        zb.call("POST", f"/servers/{server_id}/renew", {"cycles": 1, "expectedTotal": cost}, idempotency_key=key)
+    except zb.ZBError as e:
+        return back(f"/shop/servers/{server_id}", error=e.message)
+    except httpx.HTTPError:
+        return _no_answer()
+    _refresh(server_id)
+    return back(f"/shop/servers/{server_id}", ok=f"Renewed one cycle; charged up to {cost:.2f}.")
+
+
+@router.post("/servers/{server_id}/plan")
+def change_server_plan(request: Request, server_id: int, csrf_admin: str = Form(""),
+                       new_plan_id: int = Form(0), idem_key: str = Form("")):
+    go = check_csrf(request, csrf_admin)
+    if go:
+        return go
+    try:
+        row = zb.get(f"/servers/{server_id}")
+        plans = catalog.catalog()[0]
+    except zb.ZBError as e:
+        return back(f"/shop/servers/{server_id}", error=e.message)
+    except httpx.HTTPError:
+        return _no_answer()
+    if not any(p.get("id") == new_plan_id for p in catalog.plan_change_options(row, plans)):
+        return back(f"/shop/servers/{server_id}", error="That plan is not available for this server.")
+    key = idem_key.strip() or ("panel-plan-" + secrets.token_hex(12))
+    try:
+        zb.call("POST", f"/servers/{server_id}/plan", {"newPlanId": new_plan_id}, idempotency_key=key)
+    except zb.ZBError as e:
+        return back(f"/shop/servers/{server_id}", error=e.message)
+    except httpx.HTTPError:
+        return _no_answer()
+    _refresh(server_id)
+    return back(f"/shop/servers/{server_id}", ok="Plan change done.")
 
 
 # --------------------------------------------------------------- transactions

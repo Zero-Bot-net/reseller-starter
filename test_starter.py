@@ -152,6 +152,9 @@ class FakeZB:
             self.servers[row["id"]] = row
             return row, {}
         if method == "POST" and path.endswith("/renew"):
+            sid = int(path.split("/")[2])
+            if sid not in self.servers:
+                raise zb.ZBError(404, "Server not found")
             return {"message": "Renewed"}, {}
         if method == "POST" and path.startswith("/servers/") and path.endswith("/auto-renew"):
             sid = int(path.split("/")[2])
@@ -1342,7 +1345,7 @@ def test_shop_buy_buys_a_server_for_a_customer(fake, monkeypatch):
     followed = c.get(r.headers["location"])
     assert followed.status_code == 200
     for want in ("hello bot", "Server bought (id 900, Starter)", "charged up to 200.00",
-                 "Open the customer's panel"):
+                 "Open the customer's panel", "Renew one cycle", "Change plan"):
         assert want in followed.text, want
 
 
@@ -1376,3 +1379,89 @@ def test_shop_buy_refuses_bad_input_and_shows_api_errors(fake, monkeypatch):
     call = [x for x in fake.calls if x[0] == "POST" and x[1] == f"/customers/{cid}/servers"][-1]
     assert call[2]["expectedTotal"] == 100.0 and call[3] == "panel-buy-fixed"
 
+
+def test_shop_server_detail_offers_renew_and_plan_options(fake, monkeypatch):
+    fake.servers[700] = {"id": 700, "userId": 42, "name": "renewbot", "identifier": "rb1",
+                         "status": "running", "suspended": False, "suspendSource": "", "autoRenew": False,
+                         "expiresAt": "2035-01-01T00:00:00Z", "renewalCost": 120.0,
+                         "plan": dict(PLANS[0]), "node": {"name": "eu1", "locationName": "Germany"}}
+    c = admin_client(monkeypatch)
+    page = c.get("/shop/servers/700")
+    assert page.status_code == 200, page.text
+    body = page.text
+    assert 'action="/shop/servers/700/renew"' in body and "Renew one cycle" in body
+    assert "max wallet charge 120.00" in body
+    assert 'action="/shop/servers/700/plan"' in body and "Change plan" in body
+    assert '<option value="3">' in body and "estimated up to" in body
+    for absent in ('<option value="1">', '<option value="2">', '<option value="4">', '<option value="5">'):
+        assert absent not in body, absent
+    assert re.search(r'name="idem_key" value="panel-renew-[0-9a-f]{24}"', body)
+    assert re.search(r'name="idem_key" value="panel-plan-[0-9a-f]{24}"', body)
+    fake.fail_route[("GET", "/plans")] = zb.ZBError(502, "Bad gateway")
+    body = c.get("/shop/servers/700").text
+    assert "Bad gateway" in body and 'action="/shop/servers/700/renew"' in body
+    assert "Change plan" not in body and "No other plans" not in body
+
+
+def test_shop_server_renew_from_admin_desk(fake, monkeypatch):
+    fake.servers[701] = {"id": 701, "userId": 42, "name": "rb", "identifier": "r1", "status": "running",
+                         "suspended": False, "suspendSource": "", "autoRenew": False,
+                         "expiresAt": "2035-01-01T00:00:00Z", "renewalCost": 120.0,
+                         "plan": dict(PLANS[0])}
+    c = admin_client(monkeypatch)
+    page = c.get("/shop/servers/701").text
+    token = re.search(r'name="csrf_admin" value="([^"]+)"', page).group(1)
+    key = re.search(r'name="idem_key" value="(panel-renew-[0-9a-f]+)"', page).group(1)
+    assert c.post("/shop/servers/701/renew", data={"idem_key": key}).status_code == 403
+    assert not [x for x in fake.calls if x[1] == "/servers/701/renew"]
+    r = c.post("/shop/servers/701/renew", data={"csrf_admin": token, "idem_key": key})
+    assert r.status_code == 303 and r.headers["location"].startswith("/shop/servers/701?ok=")
+    call = [x for x in fake.calls if x[0] == "POST" and x[1] == "/servers/701/renew"][-1]
+    assert call[2] == {"cycles": 1, "expectedTotal": 120.0}
+    assert call[3] == key and call[3].startswith("panel-renew-")
+    assert "Renewed one cycle; charged up to 120.00." in c.get(r.headers["location"]).text
+    fake.fail_route[("POST", "/servers/701/renew")] = zb.ZBError(409, "This server's term has ended.")
+    r = c.post("/shop/servers/701/renew", data={"csrf_admin": token, "idem_key": key})
+    assert r.status_code == 303 and "error=" in r.headers["location"]
+    assert "term has ended" in c.get(r.headers["location"]).text
+    fake.fail_route[("POST", "/servers/701/renew")] = httpx.ConnectTimeout("timeout")
+    r = c.post("/shop/servers/701/renew", data={"csrf_admin": token, "idem_key": key})
+    assert r.status_code == 502 and "Zero-Bot did not answer" in r.text
+
+
+def test_shop_server_change_plan_from_admin_desk(fake, monkeypatch):
+    fake.servers[702] = {"id": 702, "userId": 42, "name": "pl", "identifier": "p1", "status": "running",
+                         "suspended": False, "suspendSource": "", "autoRenew": False,
+                         "expiresAt": "2035-01-01T00:00:00Z", "renewalCost": 120.0,
+                         "plan": dict(PLANS[0])}
+    c = admin_client(monkeypatch)
+    page = c.get("/shop/servers/702").text
+    token = re.search(r'name="csrf_admin" value="([^"]+)"', page).group(1)
+    key = re.search(r'name="idem_key" value="(panel-plan-[0-9a-f]+)"', page).group(1)
+    assert c.post("/shop/servers/702/plan", data={"new_plan_id": 3}).status_code == 403
+    for bad in (1, 2, 4, 5, 99):
+        r = c.post("/shop/servers/702/plan", data={"csrf_admin": token, "new_plan_id": bad, "idem_key": key})
+        assert r.status_code == 303 and r.headers["location"].startswith("/shop/servers/702?error=")
+        assert "That plan is not available for this server." in c.get(r.headers["location"]).text
+    retiring = {"id": 6, "name": "Old", "tier": "basic", "panelId": 1, "planType": "server",
+                "price": 10, "priceTo": 10, "billingCycle": "monthly", "retireAt": "2026-12-31T00:00:00Z"}
+    PLANS.append(retiring)
+    try:
+        r = c.post("/shop/servers/702/plan", data={"csrf_admin": token, "new_plan_id": 6, "idem_key": key})
+        assert r.status_code == 303 and "error=" in r.headers["location"]
+        assert "That plan is not available" in c.get(r.headers["location"]).text
+    finally:
+        PLANS.remove(retiring)
+    assert not [x for x in fake.calls if x[0] == "POST" and x[1] == "/servers/702/plan"]
+    r = c.post("/shop/servers/702/plan", data={"csrf_admin": token, "new_plan_id": 3, "idem_key": key})
+    assert r.status_code == 303 and r.headers["location"].startswith("/shop/servers/702?ok=")
+    call = [x for x in fake.calls if x[0] == "POST" and x[1] == "/servers/702/plan"][-1]
+    assert call[2] == {"newPlanId": 3} and call[3] == key and call[3].startswith("panel-plan-")
+    assert fake.servers[702]["plan"]["id"] == 3
+    followed = c.get(r.headers["location"]).text
+    assert "Plan change done." in followed and "Starter Plus" in followed
+    fake.servers[702]["plan"] = dict(PLANS[0])
+    fake.fail_route[("POST", "/servers/702/plan")] = zb.ZBError(409, "This server is suspended.")
+    r = c.post("/shop/servers/702/plan", data={"csrf_admin": token, "new_plan_id": 3, "idem_key": key})
+    assert r.status_code == 303 and "error=" in r.headers["location"]
+    assert "This server is suspended." in c.get(r.headers["location"]).text
