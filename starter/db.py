@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS orders (
   body TEXT NOT NULL, server_id INTEGER, price REAL NOT NULL DEFAULT 0,
   status TEXT NOT NULL,                                                      -- unpaid | paid | done | failed | check
   idem_key TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
-  first_try_at INTEGER);                                                     -- first call with idem_key
+  first_try_at INTEGER,                                                      -- first call with idem_key
+  pay_ref TEXT NOT NULL DEFAULT '');                                         -- PayStation invoice number
 CREATE TABLE IF NOT EXISTS servers (
   id INTEGER PRIMARY KEY, zb_customer_id INTEGER NOT NULL, row TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS webhook_seen (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
@@ -37,6 +38,10 @@ def init_db():
         _c.executescript(SCHEMA)
         try:  # a database made before first_try_at
             _c.execute("ALTER TABLE orders ADD COLUMN first_try_at INTEGER")
+        except sqlite3.OperationalError:
+            pass  # already there
+        try:  # a database made before PayStation payments
+            _c.execute("ALTER TABLE orders ADD COLUMN pay_ref TEXT NOT NULL DEFAULT ''")
         except sqlite3.OperationalError:
             pass  # already there
         _c.commit()

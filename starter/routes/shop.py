@@ -1,6 +1,7 @@
 """Home, order, pay, server and renew pages."""
 
 import json
+import logging
 from contextlib import closing
 from urllib.parse import urlencode
 
@@ -9,10 +10,11 @@ from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
 import zb
-from starter import catalog, config, orders, servers, web
+from starter import catalog, config, orders, payments, servers, web
 from starter.db import db
 
 router = APIRouter()
+log = logging.getLogger("starter")
 
 # What switched a server off, as its suspendSource names it, in the shop's
 # words to the customer. Zero-Bot's own values: shop = this shop's reseller
@@ -227,6 +229,8 @@ def order_view(request: Request, oid: int):
         except (zb.ZBError, httpx.HTTPError):
             pass
     return web.page(request, "pay.html", order=o, body=body, stub=config.STUB_PAYMENTS,
+                    payment_enabled=payments.enabled(), pay_ok=request.query_params.get("ok", ""),
+                    pay_error=request.query_params.get("error", ""),
                     buy_plan=buy_plan, buy_egg=buy_egg, buy_node=buy_node)
 
 
@@ -238,10 +242,55 @@ def pay(request: Request, oid: int, csrf: str = Form(...)):
     o = orders.my_order(user, oid)
     if not o or o["status"] != "unpaid":
         return RedirectResponse(f"/orders/{oid}", status_code=303)
-    if not orders.pay_stub(o):
+    if orders.pay_stub(o):
+        with closing(db()) as c:
+            c.execute("UPDATE orders SET status = 'paid' WHERE id = ? AND status = 'unpaid'", (oid,))
+            c.commit()
+        orders.fulfil(oid)
+        return RedirectResponse(f"/orders/{oid}", status_code=303)
+    if not payments.enabled():
         return PlainTextResponse("Payments are not set up yet.", status_code=501)
-    with closing(db()) as c:
-        c.execute("UPDATE orders SET status = 'paid' WHERE id = ? AND status = 'unpaid'", (oid,))
-        c.commit()
-    orders.fulfil(oid)
-    return RedirectResponse(f"/orders/{oid}", status_code=303)
+    # One PayStation invoice per order: a retry starts (or reopens) the same
+    # checkout, never a second invoice number.
+    ref = o["pay_ref"] or ""
+    if not ref:
+        ref = payments.new_reference()
+        with closing(db()) as c:
+            c.execute("UPDATE orders SET pay_ref = ? WHERE id = ? AND status = 'unpaid' AND pay_ref = ''", (ref, oid))
+            c.commit()
+        o = orders.my_order(user, oid)
+        ref = o["pay_ref"] or ref
+    try:
+        url = payments.initiate(oid, float(o["price"]), ref, user)
+    except payments.PayStationError as e:
+        log.warning("order %s: paystation initiate: %s", oid, e)
+        return RedirectResponse(f"/orders/{oid}?" + urlencode(
+            {"error": "The payment gateway did not answer. Try again in a moment."}), status_code=303)
+    return RedirectResponse(url, status_code=303)
+
+
+@router.post("/orders/{oid}/check")
+def check_payment(request: Request, oid: int, csrf: str = Form(...)):
+    """Ask PayStation about an order's payment now (the customer came back
+    before the callback, or wants to check). Settles on a verified paid
+    answer, the same as the callback and IPN."""
+    user, go = web.need_user(request, csrf)
+    if go:
+        return go
+    o = orders.my_order(user, oid)
+    if not o or o["status"] != "unpaid" or not payments.enabled():
+        return RedirectResponse(f"/orders/{oid}", status_code=303)
+    outcome = payments.confirm(o)
+    if outcome == "paid":
+        return RedirectResponse(f"/orders/{oid}?" + urlencode({"ok": "Payment confirmed."}), status_code=303)
+    if outcome == "failed":
+        return RedirectResponse(f"/orders/{oid}?" + urlencode(
+            {"error": "The payment was not completed."}), status_code=303)
+    if outcome == "refused":
+        return RedirectResponse(f"/orders/{oid}?" + urlencode(
+            {"error": "The amount paid does not match this order."}), status_code=303)
+    if outcome == "pending":
+        return RedirectResponse(f"/orders/{oid}?" + urlencode(
+            {"error": "The payment is still being confirmed. Try again in a moment."}), status_code=303)
+    return RedirectResponse(f"/orders/{oid}?" + urlencode(
+        {"error": "We could not confirm the payment yet. Try again in a moment."}), status_code=303)

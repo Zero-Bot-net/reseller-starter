@@ -2,6 +2,7 @@
 {% block body %}
 <div class="card">
   <h1>Order #{{ order.id }}</h1>
+  {% if pay_ok %}<p class="ok">{{ pay_ok }}</p>{% elif pay_error %}<p class="error">{{ pay_error }}</p>{% endif %}
   <p>{% if order.kind == "buy" %}New server {{ body.name }}{% if body.cycles and body.cycles > 1 %} ({{ body.cycles }} cycles){% endif %}{% elif order.kind == "plan" %}Change plan: {{ body.newPlanName }} on server #{{ order.server_id }}{% else %}Renew server #{{ order.server_id }}{% endif %} · <strong>{{ "%.2f"|format(order.price) }}</strong></p>
   {% if order.kind == "buy" and (buy_plan or buy_egg or buy_node) %}
   <p class="muted">{% if buy_plan %}Plan {{ buy_plan }}{% endif %}{% if buy_plan and (buy_egg or buy_node) %} · {% endif %}{% if buy_egg %}Server type {{ buy_egg }}{% endif %}{% if buy_egg and buy_node %} · {% endif %}{% if buy_node %}Location {{ buy_node }}{% endif %}</p>
@@ -11,6 +12,14 @@
     <p class="muted">Payments are a stub on this site (STUB_PAYMENTS=1): the button below marks the order paid.</p>
     <form method="post" action="/orders/{{ order.id }}/pay"><input type="hidden" name="csrf" value="{{ csrf }}">
       <button class="primary">Pay (stub)</button></form>
+    {% elif payment_enabled %}
+    {% if order.pay_ref %}<p class="muted">Payment reference: {{ order.pay_ref }}</p>{% endif %}
+    <form method="post" action="/orders/{{ order.id }}/pay"><input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="primary">Pay {{ "%.2f"|format(order.price) }} with PayStation</button></form>
+    {% if order.pay_ref %}
+    <form method="post" action="/orders/{{ order.id }}/check" style="margin-top:8px"><input type="hidden" name="csrf" value="{{ csrf }}">
+      <button>Check payment</button></form>
+    {% endif %}
     {% else %}
     <p class="error">Payments are not set up yet.</p>
     {% endif %}

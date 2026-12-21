@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import app as starter  # noqa: E402
 import zb  # noqa: E402
-from starter import catalog  # noqa: E402
+from starter import catalog, config, payments  # noqa: E402
 
 
 _ids = iter(range(500, 10_000))
@@ -1902,3 +1902,166 @@ def test_a_pending_customer_is_taken_on_a_409_and_the_row_cleared(fake):
         assert d.execute("SELECT zb_customer_id FROM users WHERE email = ?",
                          ("pend@example.com",)).fetchone()[0] == cid
         assert not d.execute("SELECT 1 FROM pending_customers WHERE zb_customer_id = ?", (cid,)).fetchone()
+
+
+@pytest.fixture()
+def paystation(monkeypatch):
+    """PayStation answers as a small fake; the merchant is configured."""
+    monkeypatch.setattr(config, "STUB_PAYMENTS", False)
+    monkeypatch.setattr(config, "PAYSTATION_MERCHANT_ID", "mid-test")
+    monkeypatch.setattr(config, "PAYSTATION_PASSWORD", "pw-test")
+    monkeypatch.setattr(config, "SITE_URL", "https://shop.example")
+    ps = {"calls": [], "state": "processing", "amount": "130.00",
+          "init": ("200", "https://pay.example/checkout/1"), "fail_status": False}
+
+    def send(path, data=None, headers=None):
+        ps["calls"].append((path, dict(data or {}), dict(headers or {})))
+        if path == "/initiate-payment":
+            code, url = ps["init"]
+            body = {"status_code": code, "message": "Payment gateway is busy"}
+            if url:
+                body["payment_url"] = url
+            return 200, body
+        if path == "/transaction-status":
+            if ps["fail_status"]:
+                raise payments.PayStationError("transport: timeout")
+            if ps["state"] is None:
+                return 200, {"status_code": "2001", "message": "not found"}
+            return 200, {"status_code": "200", "data": {
+                "invoice_number": data["invoice_number"], "trx_status": ps["state"],
+                "trx_amount": ps["amount"], "trx_id": "TRX1"}}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(payments, "_send", send)
+    return ps
+
+
+def _order_for_payment(fake, email):
+    c = signed_in(email)
+    csrf = csrf_of(c)
+    r = c.post("/order", data={"csrf": csrf, "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 1})
+    return c, csrf, int(r.headers["location"].rsplit("/", 1)[1])
+
+
+def test_paystation_pay_starts_a_checkout_and_the_callback_settles_once(fake, paystation):
+    c, csrf, oid = _order_for_payment(fake, "psflow@example.com")
+    page = c.get(f"/orders/{oid}").text
+    assert "Pay 130.00 with PayStation" in page and "Payments are not set up yet" not in page
+    r = c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    assert r.status_code == 303 and r.headers["location"] == "https://pay.example/checkout/1"
+    init = [x for x in paystation["calls"] if x[0] == "/initiate-payment"][0]
+    ref = init[1]["invoice_number"]
+    assert ref.startswith("WH-PS-") and len(ref) <= 64
+    assert init[1]["merchantId"] == "mid-test" and init[1]["password"] == "pw-test"
+    assert init[1]["payment_amount"] == "130" and init[1]["currency"] == "BDT"
+    assert init[1]["pay_with_charge"] == "0" and init[1]["cust_email"] == "psflow@example.com"
+    assert init[1]["callback_url"] == "https://shop.example/payments/paystation/callback"
+    # A retry uses the same invoice number, never a second one.
+    r = c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    inits = [x for x in paystation["calls"] if x[0] == "/initiate-payment"]
+    assert len(inits) == 2 and inits[1][1]["invoice_number"] == ref
+    page = c.get(f"/orders/{oid}").text
+    assert ref in page and "Check payment" in page
+    # The browser's query alone (status=Success) settles nothing.
+    r = c.get("/payments/paystation/callback", params={"invoice_number": ref, "status": "Success"})
+    assert r.status_code == 303 and "still being confirmed" in c.get(r.headers["location"]).text
+    with starter.closing(starter.db()) as d:
+        assert d.execute("SELECT status FROM orders WHERE id = ?", (oid,)).fetchone()[0] == "unpaid"
+    assert not [x for x in fake.calls if x[1].endswith("/servers")]
+    # Paid: the callback settles from the status API and fulfils once.
+    paystation["state"] = "Success"
+    r = c.get("/payments/paystation/callback", params={"invoice_number": ref})
+    loc = r.headers["location"]
+    done = c.get(loc).text
+    assert r.status_code == 303 and loc.startswith(f"/orders/{oid}") and "Payment confirmed." in done and "Done." in done
+    buys = [x for x in fake.calls if x[1].endswith("/servers")]
+    assert len(buys) == 1 and buys[0][3].startswith("buy-")
+    # A repeated callback does not fulfil (or charge) again.
+    c.get("/payments/paystation/callback", params={"invoice_number": ref})
+    assert len([x for x in fake.calls if x[1].endswith("/servers")]) == 1
+
+
+def test_paystation_refuses_a_short_payment_and_leaves_the_order_unpaid(fake, paystation):
+    c, csrf, oid = _order_for_payment(fake, "psshort@example.com")
+    c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    ref = [x for x in paystation["calls"] if x[0] == "/initiate-payment"][0][1]["invoice_number"]
+    paystation.update(state="success", amount="100.00")
+    r = c.get("/payments/paystation/callback", params={"invoice_number": ref})
+    assert r.status_code == 303 and "does not match" in c.get(r.headers["location"]).text
+    with starter.closing(starter.db()) as d:
+        assert d.execute("SELECT status FROM orders WHERE id = ?", (oid,)).fetchone()[0] == "unpaid"
+    assert not [x for x in fake.calls if x[1].endswith("/servers")]
+    # The IPN for the same short payment is refused too.
+    r = TestClient(starter.app).post("/payments/paystation/ipn", json={"invoice_number": ref})
+    assert r.status_code == 200 and r.json()["status"] == "error"
+    assert not [x for x in fake.calls if x[1].endswith("/servers")]
+
+
+def test_paystation_ipn_settles_and_ignores_unknown_invoices(fake, paystation):
+    c, csrf, oid = _order_for_payment(fake, "psipn@example.com")
+    c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    ref = [x for x in paystation["calls"] if x[0] == "/initiate-payment"][0][1]["invoice_number"]
+    paystation.update(state="success", amount="130.00")
+    anon = TestClient(starter.app)
+    r = anon.post("/payments/paystation/ipn", json={"invoice_number": ref, "trx_status": "Success"})
+    assert r.status_code == 200 and r.json() == {"status": "success"}
+    with starter.closing(starter.db()) as d:
+        assert d.execute("SELECT status FROM orders WHERE id = ?", (oid,)).fetchone()[0] == "done"
+    assert len([x for x in fake.calls if x[1].endswith("/servers")]) == 1
+    assert anon.post("/payments/paystation/ipn", json={"invoice_number": "WH-PS-unknown"}).json()["status"] == "ignored"
+    assert anon.post("/payments/paystation/ipn", json={}).status_code == 400
+    assert anon.post("/payments/paystation/ipn", content=b"not json").status_code == 400
+    # A status API that cannot be reached makes PayStation retry (503).
+    c2, csrf2, oid2 = _order_for_payment(fake, "psipn2@example.com")
+    c2.post(f"/orders/{oid2}/pay", data={"csrf": csrf2})
+    ref2 = [x for x in paystation["calls"] if x[0] == "/initiate-payment"][-1][1]["invoice_number"]
+    paystation["fail_status"] = True
+    r = anon.post("/payments/paystation/ipn", json={"invoice_number": ref2})
+    assert r.status_code == 503 and r.json()["status"] == "error"
+
+
+def test_paystation_initiate_error_and_check_button(fake, paystation):
+    c, csrf, oid = _order_for_payment(fake, "pserr@example.com")
+    paystation["init"] = ("500", None)
+    r = c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    assert r.status_code == 303 and "did not answer" in c.get(r.headers["location"]).text
+    # The reference is kept; the next try reuses it.
+    ref = [x for x in paystation["calls"] if x[0] == "/initiate-payment"][0][1]["invoice_number"]
+    paystation["init"] = ("200", "https://pay.example/checkout/2")
+    r = c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    init = [x for x in paystation["calls"] if x[0] == "/initiate-payment"][-1][1]
+    assert r.headers["location"] == "https://pay.example/checkout/2" and init["invoice_number"] == ref
+    # Check payment: an unreachable status API says so; a paid answer settles.
+    paystation["fail_status"] = True
+    r = c.post(f"/orders/{oid}/check", data={"csrf": csrf})
+    assert r.status_code == 303 and "could not confirm" in c.get(r.headers["location"]).text
+    paystation["fail_status"] = False
+    paystation.update(state="success", amount="130.00")
+    r = c.post(f"/orders/{oid}/check", data={"csrf": csrf})
+    assert "Payment confirmed." in c.get(r.headers["location"]).text
+    with starter.closing(starter.db()) as d:
+        assert d.execute("SELECT status FROM orders WHERE id = ?", (oid,)).fetchone()[0] == "done"
+
+
+def test_payments_are_not_set_up_without_a_provider(fake, monkeypatch):
+    monkeypatch.setattr(config, "STUB_PAYMENTS", False)
+    monkeypatch.setattr(config, "PAYSTATION_MERCHANT_ID", "")
+    monkeypatch.setattr(config, "PAYSTATION_PASSWORD", "")
+    monkeypatch.setattr(config, "SITE_URL", "")
+    c, csrf, oid = _order_for_payment(fake, "nopay@example.com")
+    assert "Payments are not set up yet." in c.get(f"/orders/{oid}").text
+    r = c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    assert r.status_code == 501 and "Payments are not set up yet." in r.text
+
+
+def test_paystation_amount_format_and_status_words():
+    assert payments._fmt_amount(130.0) == "130"
+    assert payments._fmt_amount(130.5) == "130.5"
+    assert payments._fmt_amount(130.55) == "130.55"
+    refs = {payments.new_reference() for _ in range(50)}
+    assert len(refs) == 50 and all(r.startswith("WH-PS-") and len(r) <= 64 for r in refs)
+    for raw, want in [("Success", "success"), ("successful", "success"), ("completed", "success"),
+                      ("Processing", "processing"), ("pending", "processing"), ("initiated", "processing"),
+                      ("Failed", "failed"), ("fail", "failed"), ("cancelled", "cancelled"), ("Canceled", "cancelled"),
+                      ("refund", "refunded"), ("weird", "unknown"), ("", "unknown")]:
+        assert payments.normalize_status(raw) == want, raw
