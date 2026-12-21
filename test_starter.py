@@ -57,13 +57,23 @@ class FakeZB:
         if (method, path) == ("POST", "/customers"):
             if any(c["email"] == body["email"] for c in self.customers):
                 raise zb.ZBError(409, "You already have a customer with that email or username.")
-            row = {"id": next(_ids), "email": body["email"], "username": body["username"], "servers": 0,
+            row = {"id": next(_ids), "email": body["email"], "username": body["username"],
+                   "firstName": body.get("firstName", ""), "lastName": body.get("lastName", ""), "servers": 0,
                    "createdAt": datetime.now(timezone.utc).isoformat()}
             self.customers.append(row)
             return {**row, "setPasswordLink": "x"}, {}
         if (method, path) == ("GET", "/customers"):
             q = (params or {}).get("q", "")
             return [c for c in self.customers if q in c["email"] or q in c["username"]], {}
+        if method in ("GET", "PATCH") and path.startswith("/customers/"):
+            cid = int(path.split("/")[2])
+            row = next((c for c in self.customers if c["id"] == cid), None)
+            if not row:
+                raise zb.ZBError(404, "Customer not found")
+            if method == "PATCH":
+                row.update({"email": body["email"], "username": body["username"],
+                            "firstName": body["firstName"], "lastName": body["lastName"]})
+            return row, {}
         if method == "POST" and path.endswith("/servers"):
             cid = int(path.split("/")[2])
             row = {"id": 900 + len(self.servers), "userId": cid, "name": body["name"], "status": "installing",
@@ -586,3 +596,58 @@ def test_a_plan_change_must_be_an_allowed_plan_of_a_live_term(fake):
     fake.servers[sid]["expiresAt"] = "2001-01-01T00:00:00Z"
     r = c.post(f"/servers/{sid}/plan", data={"csrf": csrf, "new_plan_id": "3"})
     assert r.status_code == 400 and "renew it first" in r.text
+
+
+def customer_id_of(email):
+    with starter.closing(starter.db()) as d:
+        return d.execute("SELECT zb_customer_id FROM users WHERE email = ?", (email,)).fetchone()[0]
+
+
+def test_a_customer_edits_their_account_details(fake):
+    c = signed_in("acct@example.com")
+    cid = customer_id_of("acct@example.com")
+    page = c.get("/account").text
+    assert 'value="acct@example.com"' in page and 'value="A"' in page and 'value="B"' in page
+    r = c.post("/account", data={"csrf": csrf_of(c), "email": "Acct2@Example.com", "username": "accttwo",
+                                 "first_name": "Bee", "last_name": "Cee"})
+    assert r.status_code == 303 and "/account?ok=" in r.headers["location"]
+    call = [x for x in fake.calls if x[0] == "PATCH"][-1]
+    assert call[1] == f"/customers/{cid}"
+    assert call[2] == {"email": "acct2@example.com", "username": "accttwo", "firstName": "Bee", "lastName": "Cee"}
+    with starter.closing(starter.db()) as d:
+        assert d.execute("SELECT email FROM users WHERE zb_customer_id = ?", (cid,)).fetchone()[0] == "acct2@example.com"
+    page = c.get(r.headers["location"]).text
+    assert "Your account was updated." in page
+    assert 'value="Bee"' in page and 'value="accttwo"' in page and 'value="acct2@example.com"' in page
+    r = TestClient(starter.app, follow_redirects=False).post(
+        "/login", data={"email": "acct2@example.com", "password": "correct horse battery", "next": "/"})
+    assert r.status_code == 303
+
+
+def test_an_account_edit_the_api_refuses_is_shown_back(fake):
+    c = signed_in("acctbad@example.com")
+    cid = customer_id_of("acctbad@example.com")
+    csrf = csrf_of(c)
+    fake.fail_route[("PATCH", f"/customers/{cid}")] = zb.ZBError(
+        400, "The username must be 3 to 30 characters: lowercase letters, digits, - and _, starting and ending with a letter or digit.")
+    r = c.post("/account", data={"csrf": csrf, "email": "acctbad@example.com", "username": "x",
+                                 "first_name": "A", "last_name": "B"})
+    assert r.status_code == 200 and "The username must be 3 to 30 characters" in r.text
+    assert 'value="x"' in r.text
+    with starter.closing(starter.db()) as d:
+        assert d.execute("SELECT email FROM users WHERE zb_customer_id = ?", (cid,)).fetchone()[0] == "acctbad@example.com"
+    # The API unreadable on GET: the page still fills from the local email.
+    fake.fail_route[("GET", f"/customers/{cid}")] = zb.ZBError(502, "Bad Gateway")
+    page = c.get("/account")
+    assert page.status_code == 200 and 'value="acctbad@example.com"' in page.text
+    # A form without its token is refused, as everywhere else.
+    assert c.post("/account", data={"csrf": "wrong", "email": "a@b.c", "username": "abc", "first_name": "A",
+                                    "last_name": "B"}).status_code == 403
+
+
+def test_an_account_email_taken_here_is_refused_locally(fake):
+    a = signed_in("collide1@example.com")
+    signed_in("collide2@example.com")
+    r = a.post("/account", data={"csrf": csrf_of(a), "email": "collide2@example.com", "username": "collide1",
+                                 "first_name": "A", "last_name": "B"})
+    assert r.status_code == 200 and "That email has an account; sign in." in r.text

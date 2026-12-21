@@ -1,5 +1,5 @@
 """Route modules, registered in page order."""
 
-from starter.routes import auth, panel, shop, webhooks
+from starter.routes import account, auth, panel, shop, webhooks
 
-ROUTERS = [auth.router, panel.router, shop.router, webhooks.router]
+ROUTERS = [auth.router, panel.router, shop.router, account.router, webhooks.router]
