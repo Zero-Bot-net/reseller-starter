@@ -1,5 +1,6 @@
 """python -m pytest -q: the starter against a fake Zero-Bot API."""
 
+import base64
 import hashlib
 import hmac
 import json
@@ -46,9 +47,15 @@ class FakeZB:
         self.fail_route = {}
         self.servers = {}
         self.customers = []
+        # allowedTiers stays "basic" so signup/catalog tests keep their tier
+        # filter; the dashboard test raises it to check both tiers render.
+        self.me = {"tenant": {"id": 4, "name": "E2E Reseller", "prefix": "rese2e", "status": "active",
+                              "allowedTiers": "basic", "siteUrl": "", "supportUrl": "", "accentColor": "#2563eb",
+                              "logoUrl": "", "dailySpendCap": 500, "webhookUrl": ""},
+                   "credits": 346.67, "spentToday": 10, "customers": 2, "servers": 1, "domains": []}
 
     def __call__(self, method, path, body=None, idempotency_key=None, params=None):
-        self.calls.append((method, path, body, idempotency_key))
+        self.calls.append((method, path, body, idempotency_key, params))
         if (method, path) in self.fail_route:
             raise self.fail_route.pop((method, path))
         if self.fail_next_with:
@@ -59,12 +66,22 @@ class FakeZB:
                 raise zb.ZBError(409, "You already have a customer with that email or username.")
             row = {"id": next(_ids), "email": body["email"], "username": body["username"],
                    "firstName": body.get("firstName", ""), "lastName": body.get("lastName", ""), "servers": 0,
+                   "suspended": False, "suspendedBy": "",
                    "createdAt": datetime.now(timezone.utc).isoformat()}
             self.customers.append(row)
             return {**row, "setPasswordLink": "x"}, {}
         if (method, path) == ("GET", "/customers"):
             q = (params or {}).get("q", "")
-            return [c for c in self.customers if q in c["email"] or q in c["username"]], {}
+            rows = [c for c in self.customers if q in (c.get("email") or "") or q in (c.get("username") or "")]
+            rows.sort(key=lambda c: c["id"], reverse=True)
+            if (params or {}).get("before"):
+                rows = [c for c in rows if c["id"] < int(params["before"])]
+            headers = {}
+            limit = int((params or {}).get("limit") or 100)
+            if len(rows) > limit:
+                rows = rows[:limit]
+                headers["X-Next-Before"] = str(rows[-1]["id"])
+            return rows, headers
         if method in ("GET", "PATCH") and path.startswith("/customers/"):
             cid = int(path.split("/")[2])
             row = next((c for c in self.customers if c["id"] == cid), None)
@@ -74,6 +91,29 @@ class FakeZB:
                 row.update({"email": body["email"], "username": body["username"],
                             "firstName": body["firstName"], "lastName": body["lastName"]})
             return row, {}
+        if method == "POST" and path.startswith("/customers/") and path.endswith(("/suspend", "/unsuspend")):
+            cid = int(path.split("/")[2])
+            row = next((c for c in self.customers if c["id"] == cid), None)
+            if not row:
+                raise zb.ZBError(404, "Customer not found")
+            on = path.endswith("/unsuspend")
+            row["suspended"], row["suspendedBy"] = not on, "" if on else "shop"
+            return {"suspended": not on}, {}
+        if method == "POST" and path.startswith("/customers/") and path.endswith("/invite"):
+            cid = int(path.split("/")[2])
+            if not any(c["id"] == cid for c in self.customers):
+                raise zb.ZBError(404, "Customer not found")
+            return {"setPasswordLink": f"https://zero-bot.net/set-password?token=inv{cid}",
+                    "setPasswordLinkExpiresAt": "2031-01-01T00:00:00Z"}, {}
+        if method == "DELETE" and path.startswith("/customers/"):
+            cid = int(path.split("/")[2])
+            row = next((c for c in self.customers if c["id"] == cid), None)
+            if not row:
+                raise zb.ZBError(404, "Customer not found")
+            if any(int(s.get("userId") or 0) == cid for s in self.servers.values()):
+                raise zb.ZBError(409, "Delete this customer's servers first.")
+            self.customers.remove(row)
+            return {"message": "Customer deleted."}, {}
         if method == "POST" and path.endswith("/servers"):
             cid = int(path.split("/")[2])
             row = {"id": 900 + len(self.servers), "userId": cid, "name": body["name"], "status": "installing",
@@ -83,13 +123,13 @@ class FakeZB:
             return row, {}
         if method == "POST" and path.endswith("/renew"):
             return {"message": "Renewed"}, {}
-        if method == "POST" and path.endswith("/auto-renew"):
+        if method == "POST" and path.startswith("/servers/") and path.endswith("/auto-renew"):
             sid = int(path.split("/")[2])
             if sid not in self.servers:
                 raise zb.ZBError(404, "Server not found")
             self.servers[sid]["autoRenew"] = bool(body["enabled"])
             return {"autoRenew": bool(body["enabled"])}, {}
-        if method == "POST" and path.endswith(("/suspend", "/unsuspend")):
+        if method == "POST" and path.startswith("/servers/") and path.endswith(("/suspend", "/unsuspend")):
             sid = int(path.split("/")[2])
             if sid not in self.servers:
                 raise zb.ZBError(404, "Server not found")
@@ -97,6 +137,11 @@ class FakeZB:
             self.servers[sid]["suspended"] = not on
             self.servers[sid]["suspendSource"] = "" if on else "shop"
             return {"suspended": not on}, {}
+        if method == "POST" and path.startswith("/servers/") and path.endswith("/panel-access"):
+            sid = int(path.split("/")[2])
+            if sid not in self.servers:
+                raise zb.ZBError(404, "Server not found")
+            return {"message": "The shop's Zero-Bot account can now open this server on the panel."}, {}
         if method == "DELETE" and path.startswith("/servers/"):
             sid = int(path.split("/")[2])
             if sid not in self.servers:
@@ -105,22 +150,37 @@ class FakeZB:
             return {"message": "Server deleted successfully. No refund has been issued."}, {}
         if method == "POST" and path.endswith("/panel-sso"):
             return {"url": "https://panel.example/auth/sso/callback?token=t"}, {}
-        if method == "GET" and path.startswith("/servers/"):
-            sid = int(path.split("/")[2])
-            if sid not in self.servers:
-                raise zb.ZBError(404, "Server not found")
-            return self.servers[sid], {}
-        if (method, path) == ("GET", "/servers"):
-            return list(self.servers.values()), {}
-        if (method, path) == ("GET", "/me"):
-            return {"tenant": {"allowedTiers": "basic"}}, {}
-        if method == "POST" and path.endswith("/plan"):
+        if method == "POST" and path.startswith("/servers/") and path.endswith("/plan"):
             sid = int(path.split("/")[2])
             if sid not in self.servers:
                 raise zb.ZBError(404, "Server not found")
             plan = next(p for p in PLANS if p["id"] == body["newPlanId"])
             self.servers[sid]["plan"] = dict(plan)
             return {"message": "Plan changed"}, {}
+        if method == "GET" and path.startswith("/servers/"):
+            sid = int(path.split("/")[2])
+            if sid not in self.servers:
+                raise zb.ZBError(404, "Server not found")
+            return self.servers[sid], {}
+        if (method, path) == ("GET", "/servers"):
+            params = params or {}
+            rows = sorted(self.servers.values(), key=lambda s: s["id"], reverse=True)
+            q = params.get("q")
+            if q:
+                rows = [s for s in rows if q in (s.get("name") or "") or q in (s.get("identifier") or "")]
+            cid = params.get("customerId")
+            if cid:
+                rows = [s for s in rows if int(s.get("userId") or 0) == int(cid)]
+            if params.get("before"):
+                rows = [s for s in rows if s["id"] < int(params["before"])]
+            headers = {}
+            limit = int(params.get("limit") or 100)
+            if len(rows) > limit:
+                rows = rows[:limit]
+                headers["X-Next-Before"] = str(rows[-1]["id"])
+            return rows, headers
+        if (method, path) == ("GET", "/me"):
+            return self.me, {}
         if (method, path) == ("GET", "/plans"):
             return {"data": [dict(p) for p in PLANS]}, {}
         if (method, path) in (("GET", "/eggs"), ("GET", "/nodes")):
@@ -689,3 +749,241 @@ def test_a_server_deleted_webhook_drops_the_cached_row(fake):
     assert ("GET", "/servers/780") in [x[:2] for x in fake.calls]  # the API answered 404
     with starter.closing(starter.db()) as d:
         assert not d.execute("SELECT 1 FROM servers WHERE id = 780").fetchone()
+
+
+# ------------------------------------------------------------- shop admin desk
+
+def admin_client(monkeypatch, password="pw", user="admin"):
+    monkeypatch.setattr(starter.config, "SHOP_ADMIN_PASSWORD", password)
+    monkeypatch.setattr(starter.config, "SHOP_ADMIN_USER", user)
+    token = base64.b64encode(f"{user}:{password}".encode()).decode()
+    return TestClient(starter.app, follow_redirects=False, headers={"Authorization": f"Basic {token}"})
+
+
+def admin_csrf(c, path="/shop/customers"):
+    r = c.get(path)
+    assert r.status_code == 200, r.text
+    return re.search(r'name="csrf_admin" value="([^"]+)"', r.text).group(1)
+
+
+def test_the_shop_admin_desk_is_off_without_a_password(fake, monkeypatch):
+    c = admin_client(monkeypatch, password="")
+    r = c.get("/shop")
+    assert r.status_code == 404 and r.text == "Not found"
+    assert c.get("/shop/customers").status_code == 404
+    assert c.get("/shop/servers").status_code == 404
+    assert c.post("/shop/customers/1/suspend", data={"csrf_admin": "x"}).status_code == 404
+    assert not fake.calls
+
+
+def test_shop_admin_needs_basic_auth_and_shows_the_shop(fake, monkeypatch):
+    monkeypatch.setattr(starter.config, "SHOP_ADMIN_PASSWORD", "pw")
+    monkeypatch.setattr(starter.config, "SHOP_ADMIN_USER", "admin")
+    anon = TestClient(starter.app, follow_redirects=False)
+    for path in ("/shop", "/shop/customers", "/shop/servers", "/shop/servers/1"):
+        r = anon.get(path)
+        assert r.status_code == 401, path
+        assert r.text == "Sign in to manage this shop."
+        assert 'Basic realm="shop"' in r.headers["www-authenticate"]
+    bad = base64.b64encode(b"admin:wrong").decode()
+    assert anon.get("/shop", headers={"Authorization": f"Basic {bad}"}).status_code == 401
+    assert anon.get("/shop", headers={"Authorization": "Basic !!!"}).status_code == 401
+    assert anon.get("/shop", headers={"Authorization": "Bearer x"}).status_code == 401
+    fake.me["tenant"]["allowedTiers"] = "basic,premium"
+    c = admin_client(monkeypatch)
+    page = c.get("/shop")
+    assert page.status_code == 200
+    for want in ("E2E Reseller", "rese2e", "active", "basic,premium", "346.67", "10.00", "500.00",
+                 'href="/shop/customers"', 'href="/shop/servers"', "shop admin", "Customers", "Servers"):
+        assert want in page.text, want
+    # A failing /me shows the API's message in the page, not a 500.
+    fake.fail_route[("GET", "/me")] = zb.ZBError(502, "Bad Gateway")
+    page = c.get("/shop")
+    assert page.status_code == 200 and "Bad Gateway" in page.text
+
+
+def test_shop_admin_forms_need_the_csrf_cookie_token(fake, monkeypatch):
+    cid = next(_ids)
+    fake.customers.append({"id": cid, "email": "csrf@example.com", "username": "csrfc", "servers": 0,
+                           "suspended": False, "suspendedBy": ""})
+    c = admin_client(monkeypatch)
+    r = c.get("/shop/customers")
+    assert r.status_code == 200
+    cookie_header = r.headers.get("set-cookie", "")
+    assert "shop_csrf=" in cookie_header and "httponly" in cookie_header.lower()
+    token = re.search(r'name="csrf_admin" value="([^"]+)"', r.text).group(1)
+    assert token in cookie_header
+    assert c.post(f"/shop/customers/{cid}/suspend", data={}).status_code == 403
+    r = c.post(f"/shop/customers/{cid}/suspend", data={"csrf_admin": "wrong"})
+    assert r.status_code == 403 and "Form expired" in r.text
+    assert not [x for x in fake.calls if x[1] == f"/customers/{cid}/suspend"]
+    r = c.post(f"/shop/customers/{cid}/suspend", data={"csrf_admin": token})
+    assert r.status_code == 303 and r.headers["location"].startswith("/shop/customers?ok=")
+    r2 = c.get("/shop/customers")
+    assert "set-cookie" not in r2.headers  # the cookie is kept
+    assert re.search(r'name="csrf_admin" value="([^"]+)"', r2.text).group(1) == token
+
+
+def test_shop_customers_lists_marks_local_accounts_and_suspends(fake, monkeypatch):
+    signed_in("shopcust@example.com")
+    cid = customer_id_of("shopcust@example.com")
+    other_id = next(_ids)
+    fake.customers.append({"id": other_id, "email": "nologin@example.com", "username": "nologin",
+                           "firstName": "No", "lastName": "Login", "servers": 2, "suspended": False,
+                           "suspendedBy": "", "createdAt": "2026-01-02T03:04:05Z"})
+    c = admin_client(monkeypatch)
+    page = c.get("/shop/customers").text
+    assert "shopcust@example.com" in page and "(site account)" in page
+    assert "nologin@example.com" in page and "2026-01-02" in page and "No Login" in page
+    assert page.count("(site account)") == 1  # only the customer with a local login
+    assert f'action="/shop/customers/{cid}/suspend"' in page
+    token = re.search(r'name="csrf_admin" value="([^"]+)"', page).group(1)
+    with starter.closing(starter.db()) as d:
+        uid = d.execute("SELECT id FROM users WHERE zb_customer_id = ?", (cid,)).fetchone()[0]
+        assert d.execute("SELECT 1 FROM sessions WHERE user_id = ?", (uid,)).fetchone()
+    r = c.post(f"/shop/customers/{cid}/suspend", data={"csrf_admin": token})
+    assert r.status_code == 303 and "ok=" in r.headers["location"]
+    call = [x for x in fake.calls if x[1] == f"/customers/{cid}/suspend"][-1]
+    assert call[0] == "POST" and call[2] == {}
+    assert next(x for x in fake.customers if x["id"] == cid)["suspended"] is True
+    with starter.closing(starter.db()) as d:
+        assert d.execute("SELECT 1 FROM users WHERE zb_customer_id = ?", (cid,)).fetchone()
+        assert not d.execute("SELECT 1 FROM sessions WHERE user_id = ?", (uid,)).fetchone()
+    page = c.get(r.headers["location"]).text
+    assert "Customer suspended." in page and "suspended by shop" in page
+    assert f'action="/shop/customers/{cid}/unsuspend"' in page
+    token = re.search(r'name="csrf_admin" value="([^"]+)"', page).group(1)
+    r = c.post(f"/shop/customers/{cid}/unsuspend", data={"csrf_admin": token})
+    assert r.status_code == 303 and "ok=" in r.headers["location"]
+    assert next(x for x in fake.customers if x["id"] == cid)["suspended"] is False
+    fake.fail_route[("POST", f"/customers/{cid}/suspend")] = zb.ZBError(409, "Customer is held by support.")
+    r = c.post(f"/shop/customers/{cid}/suspend", data={"csrf_admin": token})
+    assert "error=" in r.headers["location"]
+    assert "Customer is held by support." in c.get(r.headers["location"]).text
+
+
+def test_shop_admin_invite_and_delete_clean_up_local_accounts(fake, monkeypatch):
+    signed_in("shopdel@example.com")
+    cid = customer_id_of("shopdel@example.com")
+    c = admin_client(monkeypatch)
+    token = admin_csrf(c)
+    r = c.post(f"/shop/customers/{cid}/invite", data={"csrf_admin": token})
+    assert r.status_code == 200
+    assert f"https://zero-bot.net/set-password?token=inv{cid}" in r.text
+    assert "<code>" in r.text and "2031-01-01" in r.text
+    assert "Zero-Bot account" in r.text and "separate" in r.text
+    assert ("POST", f"/customers/{cid}/invite") in [x[:2] for x in fake.calls]
+    with starter.closing(starter.db()) as d:
+        uid = d.execute("SELECT id FROM users WHERE zb_customer_id = ?", (cid,)).fetchone()[0]
+        assert d.execute("SELECT 1 FROM sessions WHERE user_id = ?", (uid,)).fetchone()
+    # A customer with a server cannot be deleted; the API's message comes back.
+    sid = next(_ids)
+    fake.servers[sid] = {"id": sid, "userId": cid, "name": "keep", "status": "running", "suspended": False}
+    r = c.post(f"/shop/customers/{cid}/delete", data={"csrf_admin": token})
+    assert r.status_code == 303 and "error=" in r.headers["location"]
+    page = c.get(r.headers["location"]).text
+    assert 'class="error"' in page and "servers first." in page
+    with starter.closing(starter.db()) as d:
+        assert d.execute("SELECT 1 FROM users WHERE zb_customer_id = ?", (cid,)).fetchone()
+    del fake.servers[sid]
+    r = c.post(f"/shop/customers/{cid}/delete", data={"csrf_admin": token})
+    assert r.status_code == 303 and "ok=" in r.headers["location"]
+    assert ("DELETE", f"/customers/{cid}") in [x[:2] for x in fake.calls]
+    with starter.closing(starter.db()) as d:
+        assert not d.execute("SELECT 1 FROM users WHERE zb_customer_id = ?", (cid,)).fetchone()
+        assert not d.execute("SELECT 1 FROM sessions WHERE user_id = ?", (uid,)).fetchone()
+
+
+def test_shop_servers_lists_filters_and_pages(fake, monkeypatch):
+    for i in range(51):
+        fake.servers[1000 + i] = {
+            "id": 1000 + i, "userId": 42 if i % 2 else 7, "name": f"node-{i}", "identifier": f"id{i}",
+            "status": "running", "suspended": i == 0, "suspendSource": "shop" if i == 0 else "",
+            "autoRenew": False, "expiresAt": "2031-01-01T00:00:00Z",
+            "plan": {"name": "Starter", "tier": "basic"}, "node": {"name": "eu1", "locationName": "Germany"},
+            "user": {"email": "owner@example.com", "username": "owner"} if i == 50 else None}
+    c = admin_client(monkeypatch)
+    page = c.get("/shop/servers")
+    assert page.status_code == 200
+    body = page.text
+    assert "node-50" in body and "node-49" in body and "node-0" not in body  # 50 per page
+    assert "owner@example.com" in body and "#7" in body  # user row when present, else userId
+    assert "Starter" in body and "eu1" in body and "Germany" in body
+    assert f'href="/shop/servers/{1050}"' in body and "Manage" in body
+    assert "Next page" in body and "before=1001" in body
+    listing = [x for x in fake.calls if x[0] == "GET" and x[1] == "/servers"][-1]
+    assert listing[4] == {"limit": 50}
+    page2 = c.get("/shop/servers", params={"before": "1001"})
+    assert page2.status_code == 200 and "node-0" in page2.text and "Back to first" in page2.text
+    assert "Next page" not in page2.text
+    assert "suspended" in page2.text and "yes" in page2.text
+    page3 = c.get("/shop/servers", params={"q": "node-49"})
+    assert "node-49" in page3.text and "node-48" not in page3.text
+    qcall = [x for x in fake.calls if x[0] == "GET" and x[1] == "/servers"][-1]
+    assert qcall[4]["q"] == "node-49"
+    page4 = c.get("/shop/servers", params={"customer_id": "42"})
+    assert page4.status_code == 200 and "node-49" in page4.text and "node-48" not in page4.text
+    ccall = [x for x in fake.calls if x[0] == "GET" and x[1] == "/servers"][-1]
+    assert ccall[4]["customerId"] == 42
+    assert c.get("/shop/servers", params={"customer_id": "abc"}).status_code == 400
+
+
+def test_shop_server_detail_and_actions(fake, monkeypatch):
+    fake.servers[601] = {"id": 601, "userId": 42, "name": "detailbot", "identifier": "abc123",
+                         "status": "running", "suspended": False, "suspendSource": "", "autoRenew": False,
+                         "expiresAt": "2031-01-01T00:00:00Z", "renewalCost": 120.0,
+                         "plan": {"name": "Starter", "tier": "basic"},
+                         "node": {"name": "eu1", "locationName": "Germany"},
+                         "user": {"email": "owner@example.com", "username": "owner"},
+                         "panelUrl": "https://panel.example/reseller",
+                         "customerPanelUrl": "https://panel.example/s"}
+    starter.servers.store_server({"id": 601, "userId": 42, "name": "detailbot", "suspended": False})
+    c = admin_client(monkeypatch)
+    r = c.get("/shop/servers/601")
+    assert r.status_code == 200, r.text
+    for want in ("detailbot", "abc123", "owner@example.com", "Starter", "basic", "eu1", "Germany",
+                 "running", "2031-01-01", "120.00", "https://panel.example/reseller",
+                 "https://panel.example/s", "Turn auto-renew on", "Renewing and plan changes",
+                 'action="/shop/servers/601/panel-access"', "Give my Zero-Bot account access",
+                 f'action="/shop/servers/601/suspend"', f'action="/shop/servers/601/delete"',
+                 "nothing is refunded"):
+        assert want in r.text, want
+    token = re.search(r'name="csrf_admin" value="([^"]+)"', r.text).group(1)
+    r = c.post("/shop/servers/601/auto-renew", data={"csrf_admin": token, "enabled": "1"})
+    assert r.status_code == 303 and "ok=" in r.headers["location"]
+    call = [x for x in fake.calls if x[1] == "/servers/601/auto-renew"][-1]
+    assert call[0] == "POST" and call[2] == {"enabled": True}
+    assert fake.servers[601]["autoRenew"] is True
+    assert "Turn auto-renew off" in c.get("/shop/servers/601").text
+    r = c.post("/shop/servers/601/suspend", data={"csrf_admin": token})
+    assert r.status_code == 303 and "ok=" in r.headers["location"]
+    assert fake.servers[601]["suspended"] is True
+    with starter.closing(starter.db()) as d:
+        cached = json.loads(d.execute("SELECT row FROM servers WHERE id = 601").fetchone()[0])
+    assert cached["suspended"] is True
+    assert "Unsuspend" in c.get("/shop/servers/601").text
+    r = c.post("/shop/servers/601/unsuspend", data={"csrf_admin": token})
+    assert r.status_code == 303 and "ok=" in r.headers["location"]
+    assert fake.servers[601]["suspended"] is False
+    r = c.post("/shop/servers/601/panel-access", data={"csrf_admin": token})
+    assert r.status_code == 303 and "ok=" in r.headers["location"]
+    call = [x for x in fake.calls if x[1] == "/servers/601/panel-access"][-1]
+    assert call[0] == "POST" and call[2] == {}
+    assert "can now open this server on the panel" in c.get(r.headers["location"]).text
+    fake.fail_route[("POST", "/servers/601/auto-renew")] = zb.ZBError(
+        400, "Cannot enable auto-renew for a server without an expiry date")
+    r = c.post("/shop/servers/601/auto-renew", data={"csrf_admin": token, "enabled": "0"})
+    assert "error=" in r.headers["location"] and "expiry date" in c.get(r.headers["location"]).text
+    r = c.post("/shop/servers/601/delete", data={"csrf_admin": token})
+    assert r.status_code == 303 and r.headers["location"].startswith("/shop/servers?ok=")
+    assert ("DELETE", "/servers/601") in [x[:2] for x in fake.calls]
+    assert 601 not in fake.servers
+    with starter.closing(starter.db()) as d:
+        assert not d.execute("SELECT 1 FROM servers WHERE id = 601").fetchone()
+    assert "Server deleted." in c.get(r.headers["location"]).text
+
+
+def test_shop_server_page_404(fake, monkeypatch):
+    c = admin_client(monkeypatch)
+    r = c.get("/shop/servers/999")
+    assert r.status_code == 404 and r.text == "Server not found."

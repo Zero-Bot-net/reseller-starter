@@ -23,6 +23,9 @@
   .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; }
   ul.list { list-style:none; padding:0; margin:0; } ul.list li { padding:12px 0; border-top:1px solid var(--line); }
   form.inline { display:inline; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:8px 6px; border-top:1px solid var(--line); font-size:14px; vertical-align:top; }
+  .btn.small, button.small { min-height:0; padding:4px 9px; font-size:13px; }
 </style>
 </head>
 <body>
@@ -34,6 +37,14 @@
     <a href="/account">Account</a>
     <span class="muted">{{ user.email }}</span>
     <form class="inline" method="post" action="/logout"><button>Sign out</button></form></span>
+  {% endif %}
+  {% if admin %}
+  <span class="row">
+    <a href="/shop">Shop</a>
+    <a href="/shop/customers">Customers</a>
+    <a href="/shop/servers">Servers</a>
+    <span class="muted">shop admin</span>
+  </span>
   {% endif %}
 </header>
 <main>{% block body %}{% endblock %}</main>

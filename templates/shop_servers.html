@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <div class="row"><h1>Servers</h1></div>
+  {% if ok %}<p class="ok">{{ ok }}</p>{% endif %}
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  <form method="get" action="/shop/servers" class="row">
+    <input type="search" name="q" value="{{ q }}" placeholder="Search name or identifier" style="flex:1">
+    <input type="text" name="customer_id" value="{{ customer_id }}" placeholder="Customer ID" inputmode="numeric" style="max-width:160px">
+    <button>Filter</button>
+  </form>
+  {% if not rows %}<p class="muted">No servers.</p>{% endif %}
+  {% if rows %}
+  <table>
+    <thead><tr>
+      <th>ID</th><th>Name</th><th>Customer</th><th>Plan</th><th>Node</th><th>Status</th><th>Suspended</th>
+      <th>Expires</th><th>Auto-renew</th><th></th>
+    </tr></thead>
+    <tbody>
+    {% for s in rows %}
+      <tr>
+        <td>{{ s.id }}</td>
+        <td>{{ s.name or "" }}<br><span class="muted">{{ s.identifier or "" }}</span></td>
+        <td>{% if s.user %}{{ s.user.email or s.user.username or s.userId }}{% else %}#{{ s.userId }}{% endif %}</td>
+        <td>{{ (s.plan or {}).name or "—" }}</td>
+        <td>{% if s.node %}{{ s.node.name or "" }}{% if s.node.locationName %} <span class="muted">{{ s.node.locationName }}</span>{% endif %}{% else %}—{% endif %}</td>
+        <td>{{ "suspended" if s.suspended else s.status }}</td>
+        <td>{% if s.suspended %}yes{% if s.suspendSource %} ({{ s.suspendSource }}){% endif %}{% else %}no{% endif %}</td>
+        <td>{{ (s.expiresAt or "")[:10] if s.expiresAt else "—" }}</td>
+        <td>{{ "on" if s.autoRenew else "off" }}</td>
+        <td><a class="btn small" href="/shop/servers/{{ s.id }}">Manage</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  <p class="row">
+    {% if before %}<a class="btn" href="/shop/servers?{% if q %}q={{ q|urlencode }}{% endif %}{% if q and customer_id %}&amp;{% endif %}{% if customer_id %}customer_id={{ customer_id|urlencode }}{% endif %}">Back to first</a>{% endif %}
+    {% if next_before %}<a class="btn" href="/shop/servers?before={{ next_before|urlencode }}{% if q %}&amp;q={{ q|urlencode }}{% endif %}{% if customer_id %}&amp;customer_id={{ customer_id|urlencode }}{% endif %}">Next page</a>{% endif %}
+  </p>
+</div>
+{% endblock %}

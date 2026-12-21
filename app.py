@@ -16,7 +16,7 @@ works:
 import sqlite3
 from contextlib import closing
 
-from starter import auth, servers
+from starter import auth, config, servers
 from starter.catalog import buy_cost, renew_cost, up_to_cent, your_price
 from starter.db import db, now
 from starter.orders import fulfil
@@ -30,6 +30,7 @@ __all__ = [
     "auth",
     "buy_cost",
     "closing",
+    "config",
     "db",
     "fulfil",
     "now",

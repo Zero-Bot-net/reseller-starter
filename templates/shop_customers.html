@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <div class="row"><h1>Customers</h1></div>
+  {% if ok %}<p class="ok">{{ ok }}</p>{% endif %}
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  <form method="get" action="/shop/customers" class="row">
+    <input type="search" name="q" value="{{ q }}" placeholder="Search email or username" style="flex:1">
+    <button>Search</button>
+  </form>
+  {% if not rows %}<p class="muted">No customers.</p>{% endif %}
+  {% if rows %}
+  <table>
+    <thead><tr>
+      <th>ID</th><th>Email</th><th>Username</th><th>Name</th><th>Servers</th><th>Status</th><th>Created</th><th>Actions</th>
+    </tr></thead>
+    <tbody>
+    {% for c in rows %}
+      <tr>
+        <td>{{ c.id }}</td>
+        <td>{{ c.email or "" }}{% if c.has_account %} <span class="muted">(site account)</span>{% endif %}</td>
+        <td>{{ c.username or "" }}</td>
+        <td>{{ c.firstName or "" }} {{ c.lastName or "" }}</td>
+        <td>{{ c.servers if c.servers is defined else "" }}</td>
+        <td>{% if c.suspended %}suspended{% if c.suspendedBy %} by {{ c.suspendedBy }}{% endif %}{% else %}active{% endif %}</td>
+        <td>{{ (c.createdAt or "")[:10] }}</td>
+        <td>
+          <div class="row">
+            {% if c.suspended %}
+            <form method="post" action="/shop/customers/{{ c.id }}/unsuspend">
+              <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}"><button class="small">Unsuspend</button></form>
+            {% else %}
+            <form method="post" action="/shop/customers/{{ c.id }}/suspend">
+              <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}"><button class="small">Suspend</button></form>
+            {% endif %}
+            <form method="post" action="/shop/customers/{{ c.id }}/invite">
+              <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}"><button class="small">New invite link</button></form>
+            <form method="post" action="/shop/customers/{{ c.id }}/delete" onsubmit="return confirm('Delete this customer? They must have no servers.')">
+              <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}"><button class="small">Delete</button></form>
+          </div>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  <p class="row">
+    {% if before %}<a class="btn" href="/shop/customers{% if q %}?q={{ q|urlencode }}{% endif %}">Back to first</a>{% endif %}
+    {% if next_before %}<a class="btn" href="/shop/customers?before={{ next_before|urlencode }}{% if q %}&amp;q={{ q|urlencode }}{% endif %}">Next page</a>{% endif %}
+  </p>
+</div>
+{% endblock %}

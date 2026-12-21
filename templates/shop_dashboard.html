@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <div class="row"><h1>Shop</h1>
+    <span class="row">
+      <a class="btn" href="/shop/customers">Customers</a>
+      <a class="btn" href="/shop/servers">Servers</a>
+    </span>
+  </div>
+  {% if ok %}<p class="ok">{{ ok }}</p>{% endif %}
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  {% if me %}
+  {% set t = me.tenant or {} %}
+  <p><strong>{{ t.name or "Tenant" }}</strong> <span class="muted">{{ t.prefix or "" }} · {{ t.status or "" }}</span></p>
+  <p class="muted">Tiers you may sell: {{ t.allowedTiers or "none" }}</p>
+  <ul class="list">
+    <li class="row"><span>Wallet credits</span><strong>{{ "%.2f"|format(me.credits or 0) }}</strong></li>
+    <li class="row"><span>Spent today</span><strong>{{ "%.2f"|format(me.spentToday or 0) }}{% if t.dailySpendCap %} of {{ "%.2f"|format(t.dailySpendCap) }}{% else %} <span class="muted">(no daily cap)</span>{% endif %}</strong></li>
+    <li class="row"><span>Customers</span><a href="/shop/customers">{{ me.customers or 0 }}</a></li>
+    <li class="row"><span>Servers</span><a href="/shop/servers">{{ me.servers or 0 }}</a></li>
+    <li class="row"><span>Domains</span>
+      <span>{% if me.domains %}{{ me.domains|join(", ") }}{% else %}<span class="muted">none</span>{% endif %}</span></li>
+  </ul>
+  {% else %}
+  <p class="muted">Nothing loaded from Zero-Bot.</p>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <div class="row"><h1>{{ s.name }}</h1>
+    <span class="row"><a class="btn" href="/shop/servers">Back to servers</a></span>
+  </div>
+  {% if ok %}<p class="ok">{{ ok }}</p>{% endif %}
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  <p class="muted">{{ s.identifier or s.id }} · #{{ s.id }} · {{ (s.plan or {}).name or "plan" }}{% if (s.plan or {}).tier %} ({{ s.plan.tier }}){% endif %} · {{ "suspended" if s.suspended else s.status }}</p>
+  {% if s.suspended %}<p class="error">Suspended{% if s.suspendSource %}: {{ s.suspendSource }}{% endif %}.</p>{% endif %}
+  <ul class="list">
+    <li>Customer: {% if s.user %}{{ s.user.email or s.user.username or s.userId }}{% else %}#{{ s.userId }}{% endif %}</li>
+    <li>Plan: {{ (s.plan or {}).name or "—" }}{% if (s.plan or {}).tier %} · tier {{ s.plan.tier }}{% endif %}</li>
+    <li>Node: {% if s.node %}{{ s.node.name or "" }}{% if s.node.locationName %} · {{ s.node.locationName }}{% endif %}{% else %}—{% endif %}</li>
+    <li>Status: {{ s.status }} · suspended {{ "yes" if s.suspended else "no" }}{% if s.suspendSource %} · source {{ s.suspendSource }}{% endif %}</li>
+    <li>{% if s.expiresAt %}Paid until {{ s.expiresAt[:10] }}{% else %}No term{% endif %} · auto-renew {{ "on" if s.autoRenew else "off" }}</li>
+    {% if s.renewalCost is defined and s.renewalCost %}<li>Renewal cost: {{ "%.2f"|format(s.renewalCost) }}</li>{% endif %}
+  </ul>
+  {% if s.panelUrl %}<p><a href="{{ s.panelUrl }}" target="_blank" rel="noopener">Open on the panel as the shop</a></p>{% endif %}
+  {% if s.customerPanelUrl %}<p><a href="{{ s.customerPanelUrl }}" target="_blank" rel="noopener">Open the customer's panel</a></p>{% endif %}
+
+  <div class="row">
+    {% if s.suspended %}
+    <form method="post" action="/shop/servers/{{ s.id }}/unsuspend">
+      <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}"><button>Unsuspend</button></form>
+    {% else %}
+    <form method="post" action="/shop/servers/{{ s.id }}/suspend">
+      <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}"><button>Suspend</button></form>
+    {% endif %}
+    <form method="post" action="/shop/servers/{{ s.id }}/auto-renew">
+      <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}">
+      <input type="hidden" name="enabled" value="{{ '0' if s.autoRenew else '1' }}">
+      <button>{{ "Turn auto-renew off" if s.autoRenew else "Turn auto-renew on" }}</button>
+    </form>
+    <form method="post" action="/shop/servers/{{ s.id }}/panel-access">
+      <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}">
+      <button>Give my Zero-Bot account access to this server on the panel</button>
+    </form>
+    <form method="post" action="/shop/servers/{{ s.id }}/delete" onsubmit="return confirm('Delete this server? Its files are gone and nothing is refunded.')">
+      <input type="hidden" name="csrf_admin" value="{{ admin_csrf }}"><button>Delete server</button>
+    </form>
+  </div>
+  <p class="muted">Panel access makes the shop's own Zero-Bot account a subuser on this customer's server. Renewing and plan changes are done by the customer on their own server page (or the Zero-Bot dashboard).</p>
+</div>
+{% endblock %}

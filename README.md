@@ -26,6 +26,7 @@ Keep these when you change it:
 | Managing a server | `/servers/{id}` fetches the server fresh from the API and checks it is the signed-in customer's. From there: renew, change plan (a paid `plan` order, prorated difference in daily rate; a downgrade costs nothing), auto-renew on or off, suspend/unsuspend, and delete (confirm dialog; nothing is refunded). |
 | Account edit | `/account` fills the form from the Zero-Bot customer row and saves it with `PATCH /customers/{id}`; Zero-Bot validates the fields and its message is shown back. |
 | Price changes | The most Zero-Bot can charge is sent as `expectedTotal`. A price that rose since is refused (409, nothing taken) instead of sold at a loss. |
+| Shop admin | `/shop` is a small desk for the reseller, behind HTTP Basic (`SHOP_ADMIN_PASSWORD`; off, 404, until it is set): the wallet and tenant, the customer list (suspend, invite, delete), and the server list and detail page (suspend, auto-renew, grant the shop's panel access, delete). Its forms use their own CSRF cookie. |
 | Panel sign-in | The game panel sends a signed-out customer to `/sso/panel`. This site checks who they are and asks Zero-Bot for a one-use sign-in link. |
 | Staying in step | Webhooks (`/webhooks/zero-bot`, signature checked, each event acted on once), plus a full sync every `SYNC_MINUTES`. Every event type is handled: the cache is refreshed for any event with `data.serverId`; `wallet.low_balance`, `server.auto_renew_failed` and `server.expired` log a warning; `ping` logs the test webhook. |
 
@@ -77,6 +78,8 @@ For real use, put it behind https (nginx, Caddy). Then, in the Zero-Bot dashboar
 | `ZB_API` | the API's address | `https://zero-bot.net/api/reseller/v1` |
 | `ZB_WEBHOOK_SECRET` | the webhook's secret; without it every webhook is refused | empty |
 | `SITE_NAME` | your shop's name | `My Hosting` |
+| `SHOP_ADMIN_USER` | the `/shop` admin desk's Basic-auth user | `admin` |
+| `SHOP_ADMIN_PASSWORD` | its password; empty leaves `/shop` off (404) | empty |
 | `DB_PATH` | the SQLite file | `starter.db` |
 | `STUB_PAYMENTS` | `1`: the Pay button marks an order paid. For trying it out only | `0` |
 | `SYNC_MINUTES` | how often the full sync runs | `10` |
@@ -106,7 +109,9 @@ The tests run the site against a fake API. They cover: signup creates the Zero-B
 tiers; a buy that times out is retried with the same key and done once; a refusal fails the order; an in-flight answer
 waits; a form without its token is refused; `/sso/panel` signs in only a signed-in customer; a webhook is checked and
 acted on once, and every event type is logged; a server page shows only its owner's server and its actions call the API;
-a plan change is a paid order done once; the account edit updates Zero-Bot and the local email.
+a plan change is a paid order done once; the account edit updates Zero-Bot and the local email; the shop admin desk is
+404 without a password, 401 without Basic auth, refuses forms without its CSRF token, and its customer/server actions
+call the API and clean up local sessions, users and cached rows.
 
 ## Files
 
@@ -118,6 +123,7 @@ starter/config.py     env settings
 starter/db.py         SQLite schema, connection and clock
 starter/auth.py       passwords, sessions, Zero-Bot customers
 starter/web.py        pages, safe redirects, CSRF check
+starter/admin.py      the shop admin desk's Basic auth and CSRF helpers
 starter/catalog.py    catalog, pricing and markup
 starter/servers.py    the cached servers
 starter/orders.py     orders, payment stub, fulfilment and retries
@@ -128,7 +134,8 @@ starter/routes/       one module per feature:
   panel.py            /sso/panel
   shop.py             home, order, pay, server page and its actions, renew
   webhooks.py         /webhooks/zero-bot
-templates/            the pages (home, order, pay, server, account, login, signup)
+  admin.py            /shop (dashboard, customers, servers, behind Basic auth)
+templates/            the pages (home, order, pay, server, account, login, signup, shop_*)
 test_starter.py       tests against a fake API
 ```
 

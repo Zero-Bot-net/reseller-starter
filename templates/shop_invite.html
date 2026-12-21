@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <div class="row"><h1>Invite link</h1><a class="btn" href="/shop/customers">Back to customers</a></div>
+  <p>Give this one-time link to customer #{{ customer_id }}:</p>
+  <p><code>{{ link }}</code></p>
+  {% if expires_at %}<p class="muted">The link expires at {{ expires_at }}.</p>{% endif %}
+  <p class="muted">This link sets a password on the customer's Zero-Bot account (panel/dashboard); their login on this site is separate.</p>
+</div>
+{% endblock %}
