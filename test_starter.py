@@ -651,3 +651,41 @@ def test_an_account_email_taken_here_is_refused_locally(fake):
     r = a.post("/account", data={"csrf": csrf_of(a), "email": "collide2@example.com", "username": "collide1",
                                  "first_name": "A", "last_name": "B"})
     assert r.status_code == 200 and "That email has an account; sign in." in r.text
+
+
+def _post_webhook(event_id, payload):
+    body = json.dumps({"id": event_id, **payload}).encode()
+    t = int(time.time())
+    sig = "t=%d,v1=%s" % (t, hmac.new(b"whsec_test", f"{t}.".encode() + body, hashlib.sha256).hexdigest())
+    return TestClient(starter.app).post("/webhooks/zero-bot", content=body,
+                                        headers={"Webhook-Signature": sig, "Webhook-Id": str(event_id)})
+
+
+def test_an_auto_renew_failure_webhook_logs_a_warning(fake, caplog):
+    with caplog.at_level("WARNING"):
+        r = _post_webhook(45, {"type": "server.auto_renew_failed",
+                               "data": {"serverId": 778, "customerId": 55, "name": "mybot"}})
+    assert r.text == "ok"
+    assert "auto-renew failed for server 778 (mybot) of customer 55" in caplog.text
+    assert "top up the Zero-Bot wallet" in caplog.text and "tell the customer" in caplog.text
+
+
+def test_an_expired_server_webhook_logs_and_a_ping_is_logged(fake, caplog):
+    with caplog.at_level("INFO"):
+        r = _post_webhook(46, {"type": "server.expired",
+                               "data": {"serverId": 779, "customerId": 56, "name": "oldbot", "held": False}})
+        p = _post_webhook(47, {"type": "ping", "data": {}})
+    assert r.text == "ok" and p.text == "ok"
+    assert "server 779 (oldbot) of customer 56 expired" in caplog.text
+    assert "Zero-Bot test webhook received" in caplog.text
+
+
+def test_a_server_deleted_webhook_drops_the_cached_row(fake):
+    starter.servers.store_server({"id": 780, "userId": 1234, "name": "gone", "status": "running"})
+    with starter.closing(starter.db()) as d:
+        assert d.execute("SELECT 1 FROM servers WHERE id = 780").fetchone()
+    r = _post_webhook(48, {"type": "server.deleted", "data": {"serverId": 780, "name": "gone"}})
+    assert r.text == "ok"
+    assert ("GET", "/servers/780") in [x[:2] for x in fake.calls]  # the API answered 404
+    with starter.closing(starter.db()) as d:
+        assert not d.execute("SELECT 1 FROM servers WHERE id = 780").fetchone()

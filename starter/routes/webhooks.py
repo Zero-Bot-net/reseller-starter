@@ -36,21 +36,35 @@ def handle_webhook(raw: bytes, signature: str, event_id: str):
             return PlainTextResponse("seen")
         c.commit()
     event = json.loads(raw)
-    sid = (event.get("data") or {}).get("serverId")
-    log.info("webhook %s %s server %s", event_id, event.get("type"), sid)
+    etype = event.get("type")
+    data = event.get("data") or {}
+    sid = data.get("serverId")
+    log.info("webhook %s %s server %s", event_id, etype, sid)
     if sid:
         # The event says what happened; the server's full row (its panel
-        # link, plan) comes from the API.
+        # link, plan) comes from the API. A deleted one (404 or "deleted")
+        # leaves the cache in refresh_server.
         try:
             servers.refresh_server(int(sid))
         except Exception as e:  # noqa: BLE001 - the sync catches up
             log.warning("webhook %s: refresh server %s: %s", event_id, sid, e)
-    if event.get("type") == "wallet.low_balance":
+    if etype == "wallet.low_balance":
         # Your Zero-Bot wallet does not hold the auto-renewals due before
         # `until`: top it up before they fail. Sent at most once a day.
-        d = event.get("data") or {}
         log.warning("Zero-Bot wallet is %s short of %s needed for %s auto-renewal(s) before %s: top it up",
-                    d.get("short"), d.get("needed"), d.get("servers"), d.get("until"))
-    # server.auto_renew_failed: your wallet was short. Top it up, and tell
-    # your customer if you want to. server.expired: ask your customer to pay.
+                    data.get("short"), data.get("needed"), data.get("servers"), data.get("until"))
+    elif etype == "server.auto_renew_failed":
+        # Your wallet was short when an auto-renewal ran: top it up, and
+        # tell the customer their server was not renewed.
+        log.warning("webhook %s: auto-renew failed for server %s (%s) of customer %s: top up the Zero-Bot wallet "
+                    "and tell the customer", event_id, sid, data.get("name"), data.get("customerId"))
+    elif etype == "server.expired":
+        # The term ran out and the server is off; ask the customer to pay.
+        log.warning("webhook %s: server %s (%s) of customer %s expired: ask the customer to renew",
+                    event_id, sid, data.get("name"), data.get("customerId"))
+    elif etype == "ping":
+        log.info("Zero-Bot test webhook received (event %s)", event_id)
+    # Every other event (server.installed, server.renewed, server.deleted,
+    # server.plan_changed, server.suspended, server.unsuspended) is in the
+    # webhook line above and in the refreshed cache.
     return PlainTextResponse("ok")
