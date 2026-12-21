@@ -52,7 +52,8 @@ def in_flight(e: zb.ZBError) -> bool:
     """A 409 that means "the first request with this key has not finished":
     ask again later with the same key."""
     m = e.message.lower()
-    return e.status == 409 and ("still running" in m or "already in progress." in m)
+    return e.status == 409 and ("still running" in m or "already in progress." in m
+                                or "another purchase from this shop is running" in m)
 
 
 def outcome_unknown(e: zb.ZBError) -> bool:

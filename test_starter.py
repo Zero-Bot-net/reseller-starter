@@ -1819,6 +1819,26 @@ def test_shop_admin_refuses_non_ascii_basic_credentials_with_401(fake, monkeypat
         assert r.status_code == 401, creds
 
 
+def test_a_spend_lock_409_waits_and_retries_with_the_same_key(fake):
+    c = signed_in("lock@example.com")
+    cid = customer_id_of("lock@example.com")
+    csrf = csrf_of(c)
+    r = c.post("/order", data={"csrf": csrf, "name": "bot", "plan_id": 1, "egg_id": 1, "node_id": 1})
+    oid = int(r.headers["location"].rsplit("/", 1)[1])
+    fake.fail_route[("POST", f"/customers/{cid}/servers")] = zb.ZBError(
+        409, "Another purchase from this shop is running. Try again.")
+    c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    page = c.get(f"/orders/{oid}").text
+    assert "Paid." in page and "Still working on it" in page and "refunded" not in page
+    with starter.closing(starter.db()) as d:
+        o = d.execute("SELECT status, error, idem_key FROM orders WHERE id = ?", (oid,)).fetchone()
+    assert o["status"] == "paid" and o["error"] == "Still working on it."
+    starter.sync_once()
+    assert "Done." in c.get(f"/orders/{oid}").text
+    buys = [x for x in fake.calls if x[0] == "POST" and x[1].endswith("/servers")]
+    assert len(buys) == 2 and buys[0][3] == buys[1][3] == o["idem_key"]
+
+
 def test_a_customer_chooses_cycles_on_the_order_page(fake):
     c = signed_in("cycles@example.com")
     page = c.get("/order").text
