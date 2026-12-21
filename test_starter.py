@@ -29,11 +29,14 @@ class FakeZB:
     def __init__(self):
         self.calls = []
         self.fail_next_with = None
+        self.fail_route = {}
         self.servers = {}
         self.customers = []
 
     def __call__(self, method, path, body=None, idempotency_key=None, params=None):
         self.calls.append((method, path, body, idempotency_key))
+        if (method, path) in self.fail_route:
+            raise self.fail_route.pop((method, path))
         if self.fail_next_with:
             e, self.fail_next_with = self.fail_next_with, None
             raise e
@@ -55,6 +58,26 @@ class FakeZB:
             return row, {}
         if method == "POST" and path.endswith("/renew"):
             return {"message": "Renewed"}, {}
+        if method == "POST" and path.endswith("/auto-renew"):
+            sid = int(path.split("/")[2])
+            if sid not in self.servers:
+                raise zb.ZBError(404, "Server not found")
+            self.servers[sid]["autoRenew"] = bool(body["enabled"])
+            return {"autoRenew": bool(body["enabled"])}, {}
+        if method == "POST" and path.endswith(("/suspend", "/unsuspend")):
+            sid = int(path.split("/")[2])
+            if sid not in self.servers:
+                raise zb.ZBError(404, "Server not found")
+            on = path.endswith("/unsuspend")
+            self.servers[sid]["suspended"] = not on
+            self.servers[sid]["suspendSource"] = "" if on else "shop"
+            return {"suspended": not on}, {}
+        if method == "DELETE" and path.startswith("/servers/"):
+            sid = int(path.split("/")[2])
+            if sid not in self.servers:
+                raise zb.ZBError(404, "Server not found")
+            del self.servers[sid]
+            return {"message": "Server deleted successfully. No refund has been issued."}, {}
         if method == "POST" and path.endswith("/panel-sso"):
             return {"url": "https://panel.example/auth/sso/callback?token=t"}, {}
         if method == "GET" and path.startswith("/servers/"):
@@ -350,3 +373,101 @@ def test_a_low_balance_warning_is_logged_and_needs_no_server(fake, caplog):
     assert r.text == "ok"
     assert "200 short of 300 needed for 2 auto-renewal(s)" in caplog.text
     assert not [x for x in fake.calls if x[1].startswith("/servers/")]
+
+
+def buy_a_server(c, fake, name="bot"):
+    csrf = csrf_of(c)
+    r = c.post("/order", data={"csrf": csrf, "name": name, "plan_id": 1, "egg_id": 1, "node_id": 1})
+    oid = int(r.headers["location"].rsplit("/", 1)[1])
+    c.post(f"/orders/{oid}/pay", data={"csrf": csrf})
+    return max(fake.servers)
+
+
+def test_a_server_page_shows_only_its_owners_server(fake):
+    c = signed_in("srv@example.com")
+    sid = buy_a_server(c, fake, "owned")
+    fake.servers[sid].update(identifier="abc123", status="running", plan={"name": "Starter", "price": 100},
+                             node={"name": "eu1", "locationName": "Germany"}, expiresAt="2031-01-01T00:00:00Z",
+                             renewalCost=120.0, panelUrl="https://panel.example/reseller", autoRenew=True)
+    r = TestClient(starter.app, follow_redirects=False).get(f"/servers/{sid}")
+    assert r.status_code == 303 and r.headers["location"].startswith("/login")
+    page = c.get(f"/servers/{sid}")
+    assert page.status_code == 200
+    for want in ("owned", "abc123", "Starter", "eu1", "Germany", "2031-01-01", "120.00", "Open panel",
+                 "Turn auto-renew off", "Renew one cycle"):
+        assert want in page.text, want
+    other = signed_in("other@example.com")
+    assert other.get(f"/servers/{sid}").status_code == 404
+    assert c.get("/servers/999999").status_code == 404
+    # A deleted row is no server any more, and leaves the cache.
+    fake.servers[sid]["status"] = "deleted"
+    assert c.get(f"/servers/{sid}").status_code == 404
+    with starter.closing(starter.db()) as d:
+        assert not d.execute("SELECT 1 FROM servers WHERE id = ?", (sid,)).fetchone()
+
+
+def test_suspend_and_unsuspend_a_server(fake):
+    c = signed_in("susp@example.com")
+    sid = buy_a_server(c, fake, "sbot")
+    fake.servers[sid]["status"] = "running"
+    page = c.get(f"/servers/{sid}").text
+    assert f'action="/servers/{sid}/suspend"' in page and "Unsuspend" not in page
+    r = c.post(f"/servers/{sid}/suspend", data={"csrf": csrf_of(c)})
+    assert r.status_code == 303 and r.headers["location"].startswith(f"/servers/{sid}?ok=")
+    assert ("POST", f"/servers/{sid}/suspend") in [x[:2] for x in fake.calls]
+    assert fake.servers[sid]["suspended"] is True
+    page = c.get(f"/servers/{sid}").text
+    assert "Unsuspend" in page and "switched off by the shop" in page
+    fake.fail_route[("POST", f"/servers/{sid}/unsuspend")] = zb.ZBError(409, "This server is held by support; you cannot switch it on.")
+    r = c.post(f"/servers/{sid}/unsuspend", data={"csrf": csrf_of(c)})
+    assert r.status_code == 303 and "error=" in r.headers["location"]
+    assert "cannot switch it on" in c.get(r.headers["location"]).text
+    assert fake.servers[sid]["suspended"] is True
+    r = c.post(f"/servers/{sid}/unsuspend", data={"csrf": csrf_of(c)})
+    assert r.status_code == 303 and "ok=" in r.headers["location"]
+    assert fake.servers[sid]["suspended"] is False
+    page = c.get(f"/servers/{sid}").text
+    assert f'action="/servers/{sid}/suspend"' in page and "Unsuspend" not in page
+
+
+def test_auto_renew_toggles_through_the_api(fake):
+    c = signed_in("autorenew@example.com")
+    sid = buy_a_server(c, fake, "arbot")
+    fake.servers[sid]["expiresAt"] = "2031-01-01T00:00:00Z"
+    r = c.post(f"/servers/{sid}/auto-renew", data={"csrf": csrf_of(c), "enabled": "1"})
+    assert r.status_code == 303 and "ok=" in r.headers["location"]
+    call = [x for x in fake.calls if x[1] == f"/servers/{sid}/auto-renew"][-1]
+    assert call[2] == {"enabled": True}
+    assert fake.servers[sid]["autoRenew"] is True
+    page = c.get(r.headers["location"]).text
+    assert "Auto-renew is on." in page and "Turn auto-renew off" in page
+    r = c.post(f"/servers/{sid}/auto-renew", data={"csrf": csrf_of(c), "enabled": "0"})
+    call = [x for x in fake.calls if x[1] == f"/servers/{sid}/auto-renew"][-1]
+    assert call[2] == {"enabled": False}
+    assert fake.servers[sid]["autoRenew"] is False
+    fake.fail_route[("POST", f"/servers/{sid}/auto-renew")] = zb.ZBError(400, "Cannot enable auto-renew for a server without an expiry date")
+    r = c.post(f"/servers/{sid}/auto-renew", data={"csrf": csrf_of(c), "enabled": "1"})
+    assert "error=" in r.headers["location"] and "expiry date" in c.get(r.headers["location"]).text
+
+
+def test_deleting_a_server_calls_the_api_and_drops_it(fake):
+    c = signed_in("del@example.com")
+    sid = buy_a_server(c, fake, "delbot")
+    page = c.get(f"/servers/{sid}").text
+    assert f'action="/servers/{sid}/delete"' in page and "nothing is refunded" in page
+    r = c.post(f"/servers/{sid}/delete", data={"csrf": csrf_of(c)})
+    assert r.status_code == 303 and r.headers["location"].startswith("/?ok=")
+    assert ("DELETE", f"/servers/{sid}") in [x[:2] for x in fake.calls]
+    assert sid not in fake.servers
+    home = c.get(r.headers["location"]).text
+    assert "Server deleted." in home and "delbot" not in home
+    with starter.closing(starter.db()) as d:
+        assert not d.execute("SELECT 1 FROM servers WHERE id = ?", (sid,)).fetchone()
+
+
+def test_home_links_to_the_server_page(fake):
+    c = signed_in("link@example.com")
+    sid = buy_a_server(c, fake, "linkbot")
+    page = c.get("/").text
+    assert f'href="/servers/{sid}"' in page and '>Manage</a>' in page
+    assert f'action="/servers/{sid}/renew"' in page

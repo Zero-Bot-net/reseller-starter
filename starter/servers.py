@@ -21,6 +21,33 @@ def store_server(row: dict):
         c.commit()
 
 
+def remove_server(server_id: int):
+    with closing(db()) as c:
+        c.execute("DELETE FROM servers WHERE id = ?", (server_id,))
+        c.commit()
+
+
+def owned_server(user, server_id: int):
+    """One server fresh from the API, only if this user owns it. The cache is
+    kept in step on the way: stored when the row is valid and the user's, the
+    local row dropped when Zero-Bot says it is gone (404 or "deleted"). None
+    means it is not this user's or no longer exists."""
+    try:
+        row = zb.get(f"/servers/{server_id}")
+    except zb.ZBError as e:
+        if e.status == 404:
+            remove_server(server_id)
+            return None
+        raise
+    if row.get("status") == "deleted":
+        remove_server(server_id)
+        return None
+    if int(row.get("userId") or 0) != user["zb_customer_id"]:
+        return None
+    store_server(row)
+    return row
+
+
 def refresh_server(server_id: int):
     """One server from the API into the cache; a deleted one is dropped."""
     try:
@@ -31,8 +58,6 @@ def refresh_server(server_id: int):
         else:
             raise
     if row is None or row.get("status") == "deleted":
-        with closing(db()) as c:
-            c.execute("DELETE FROM servers WHERE id = ?", (server_id,))
-            c.commit()
+        remove_server(server_id)
         return
     store_server(row)

@@ -2,15 +2,17 @@
 {% block body %}
 <div class="card">
   <div class="row"><h1>Your servers</h1><a class="btn primary" href="/order">Order a server</a></div>
+  {% if ok %}<p class="ok">{{ ok }}</p>{% endif %}
   {% if not servers %}<p class="muted">No servers yet.</p>{% endif %}
   <ul class="list">
   {% for s in servers %}
     <li class="row">
-      <span><strong>{{ s.name }}</strong>
+      <span><a href="/servers/{{ s.id }}"><strong>{{ s.name }}</strong></a>
         <span class="muted">· {{ (s.plan or {}).name or "plan" }} · {{ "suspended" if s.suspended else s.status }}
         {% if s.expiresAt %}· paid until {{ s.expiresAt[:10] }}{% endif %}</span></span>
       <span class="row">
         {% if s.customerPanelUrl %}<a class="btn" href="{{ s.customerPanelUrl }}" target="_blank" rel="noopener">Open panel</a>{% endif %}
+        <a class="btn" href="/servers/{{ s.id }}">Manage</a>
         <form class="inline" method="post" action="/servers/{{ s.id }}/renew">
           <input type="hidden" name="csrf" value="{{ csrf }}"><button>Renew</button></form>
       </span>
