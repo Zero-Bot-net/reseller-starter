@@ -26,7 +26,7 @@ Keep these when you change it:
 | Managing a server | `/servers/{id}` fetches the server fresh from the API and checks it is the signed-in customer's. From there: renew, change plan (a paid `plan` order, prorated difference in daily rate; a downgrade costs nothing), auto-renew on or off, and delete (confirm dialog; nothing is refunded). Suspending a server is the shop's control, in the `/shop` admin desk (or the Zero-Bot dashboard), never the customer's; a suspended server shows why and stays off until the shop switches it back on. |
 | Account edit | `/account` fills the form from the Zero-Bot customer row and saves it with `PATCH /customers/{id}`; Zero-Bot validates the fields and its message is shown back. |
 | Price changes | The most Zero-Bot can charge is sent as `expectedTotal`. A price that rose since is refused (409, nothing taken) instead of sold at a loss. |
-| Shop admin | `/shop` is a small desk for the reseller, behind HTTP Basic (`SHOP_ADMIN_PASSWORD`; off, 404, until it is set): the wallet and tenant, customers (suspend, invite, delete), servers (suspend, auto-renew, panel access, delete), wallet transactions, webhook deliveries (test, retry) and the brand / panel-domain settings. Its forms use their own CSRF cookie. |
+| Shop admin | `/shop` is a small desk for the reseller, behind HTTP Basic (`SHOP_ADMIN_PASSWORD`; off, 404, until it is set): the wallet and tenant, customers (suspend, invite, delete), servers (suspend, auto-renew, panel access, delete, renew one cycle, change plan), buying a server for a customer through the reseller API (with `expectedTotal` and an `Idempotency-Key`), wallet transactions, webhook deliveries (test, retry) and the brand / panel-domain settings. Its forms use their own CSRF cookie. |
 | Panel sign-in | The game panel sends a signed-out customer to `/sso/panel`. This site checks who they are and asks Zero-Bot for a one-use sign-in link. |
 | Staying in step | Webhooks (`/webhooks/zero-bot`, signature checked, each event acted on once), plus a full sync every `SYNC_MINUTES`. Every event type is handled: the cache is refreshed for any event with `data.serverId`; `wallet.low_balance`, `server.auto_renew_failed` and `server.expired` log a warning; `ping` logs the test webhook. |
 
@@ -97,9 +97,15 @@ behind https: Basic auth sends the password on every request. Admin forms carry 
 - `/shop/customers` — search and page through Zero-Bot customers, see which have an account on this site, suspend,
   unsuspend, make a one-time invite link (that sets the customer's Zero-Bot password, not their login here), or delete.
   Suspending or deleting signs them out of this site too.
+- `/shop/buy` — buy a server for any customer through the reseller API (`POST /customers/{id}/servers` with
+  `planId`, `eggId`, `nodeId`, `cycles` and `expectedTotal` as the most the wallet may be charged, plus a hidden
+  `Idempotency-Key`). Wallet credits are shown; there is no customer payment step here. The customer `/order` and
+  pay flow still exists; this page is for reseller-side purchases and battletesting the server API.
 - `/shop/servers` and `/shop/servers/{id}` — filter and page; suspend/unsuspend (the customer's page has no such
-  button), toggle auto-renew, make the shop's own Zero-Bot account a subuser on the server's panel, or delete (clears
-  the local cache row). Renewing and plan changes stay on the customer's own server page.
+  button), toggle auto-renew, make the shop's own Zero-Bot account a subuser on the server's panel, delete (clears
+  the local cache row), renew one cycle (`POST /servers/{id}/renew` with `cycles: 1` and `expectedTotal`) and change
+  plan (`POST /servers/{id}/plan` with `newPlanId`, only to the plans offered for it; no `expectedTotal`). Both admin
+  charges send hidden `Idempotency-Key` values made with the page.
 - `/shop/transactions` — Zero-Bot's charges to your wallet (filter by type), to reconcile what you billed.
 - `/shop/webhooks` — webhook URL and secret state, event list, recent deliveries with a retry button and a test
   button.
@@ -137,8 +143,10 @@ waits; a form without its token is refused; `/sso/panel` signs in only a signed-
 acted on once, and every event type is logged; a server page shows only its owner's server and its actions call the API;
 a plan change is a paid order done once; the account edit updates Zero-Bot and the local email; the shop admin desk is
 404 without a password, 401 without Basic auth, refuses forms without its CSRF token, and its customer/server actions
-call the API and clean up local sessions, users and cached rows; its transactions, webhook deliveries (test/retry),
-brand save and panel-domain set/verify/remove call the API and show its refusals back.
+call the API and clean up local sessions, users and cached rows; the shop admin buys a server for a customer
+(plan, egg, node, cycles, `expectedTotal`, idempotency key) and renews or changes plan from the server page (allowed
+plans only), showing the API's refusals back; its transactions, webhook deliveries (test/retry), brand save and
+panel-domain set/verify/remove call the API and show its refusals back.
 
 ## Files
 
@@ -161,7 +169,7 @@ starter/routes/       one module per feature:
   panel.py            /sso/panel
   shop.py             home, order, pay, server page and its actions (renew, plan, auto-renew, delete)
   webhooks.py         /webhooks/zero-bot
-  admin.py            /shop (dashboard, customers, servers, transactions, webhooks, settings) behind Basic auth
+  admin.py            /shop (dashboard, buy, customers, servers, renew/plan, transactions, webhooks, settings) behind Basic auth
 templates/            the pages (home, order, pay, server, account, login, signup, shop_*)
 test_starter.py       tests against a fake API
 ```
