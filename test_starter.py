@@ -1686,7 +1686,7 @@ def test_the_order_page_and_buy_store_the_chosen_nodes_price(fake, monkeypatch):
     assert json.loads(o["body"])["expectedTotal"] == 132.0
     admin = admin_client(monkeypatch)
     page = admin.get("/shop/buy").text
-    assert "up to 171.60/cycle" in page
+    assert "up to 132.00/cycle" in page
 
 
 def test_retiring_plans_are_off_sale_everywhere(fake, monkeypatch):

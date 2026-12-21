@@ -114,7 +114,7 @@ def buy_page(request: Request, customer_id: str = "", idem_key: str = ""):
     for p in plans:
         compat = [n for n in nodes if not catalog.compatible_problem(p, None, n)]
         cost = max(catalog.buy_cost(p, n) for n in compat) if compat else catalog.buy_cost(p, None)
-        p["maxCost"] = catalog.your_price(cost)
+        p["maxCost"] = cost
     if customer_id and not any(str(c.get("id")) == customer_id for c in customers):
         customers = [{"id": customer_id, "email": "", "username": ""}, *customers]
     return admin_page(request, "shop_buy.html", customers=customers, customer_id=customer_id,
