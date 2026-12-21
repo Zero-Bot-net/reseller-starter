@@ -23,9 +23,11 @@ Keep these when you change it:
 | The API key | `ZB_KEY`, an environment variable on your server. Never in a page, an app or a repository. |
 | Your customers | Your own accounts here: scrypt passwords, sessions in the database, a CSRF token on every form. Zero-Bot never sees their passwords. |
 | Buying and renewing | An order is paid first, then done on Zero-Bot with an `Idempotency-Key` made with the order. After a timeout the same key is sent again, so your wallet is charged once. |
+| Managing a server | `/servers/{id}` fetches the server fresh from the API and checks it is the signed-in customer's. From there: renew, change plan (a paid `plan` order, prorated difference in daily rate; a downgrade costs nothing), auto-renew on or off, suspend/unsuspend, and delete (confirm dialog; nothing is refunded). |
+| Account edit | `/account` fills the form from the Zero-Bot customer row and saves it with `PATCH /customers/{id}`; Zero-Bot validates the fields and its message is shown back. |
 | Price changes | The most Zero-Bot can charge is sent as `expectedTotal`. A price that rose since is refused (409, nothing taken) instead of sold at a loss. |
 | Panel sign-in | The game panel sends a signed-out customer to `/sso/panel`. This site checks who they are and asks Zero-Bot for a one-use sign-in link. |
-| Staying in step | Webhooks (`/webhooks/zero-bot`, signature checked, each event acted on once), plus a full sync every `SYNC_MINUTES`. |
+| Staying in step | Webhooks (`/webhooks/zero-bot`, signature checked, each event acted on once), plus a full sync every `SYNC_MINUTES`. Every event type is handled: the cache is refreshed for any event with `data.serverId`; `wallet.low_balance`, `server.auto_renew_failed` and `server.expired` log a warning; `ping` logs the test webhook. |
 
 ## What is yours to write
 
@@ -58,8 +60,11 @@ http://127.0.0.1:8080.
 
 For real use, put it behind https (nginx, Caddy). Then, in the Zero-Bot dashboard under **Reseller**:
 
-1. **API:** make a key. This needs two-factor sign-in on your account. The site needs the `manage` and `spend` scopes;
-   add `delete` only if you add deleting. Limit the key to your server's address.
+1. **API:** make a key. This needs two-factor sign-in on your account. The site needs the `manage`, `spend` and
+   `delete` scopes for every feature: `manage` for the customer and server switches and the account edit, `spend`
+   for buying, renewing, plan changes and auto-renew, and `delete` only for deleting a server (or a customer). Drop
+   `delete` — and the Delete button in `templates/server.html` — if you do not want customers deleting servers.
+   Limit the key to your server's address.
 2. **API → Daily spending cap:** the most a day's orders may take, so a leaked key costs at most that.
 3. **API → Webhook:** `https://<your site>/webhooks/zero-bot`. Its secret goes in `ZB_WEBHOOK_SECRET`.
 4. **Brand → Your own billing site:** `https://<your site>`, so the panel sends your customers to `/sso/panel`.
@@ -88,7 +93,8 @@ customer → /order → order "unpaid" → your payment provider confirms → "p
              ↘ not settled after 20 hours → "check" (look at GET /transactions)
 ```
 
-Renewals work the same way through `POST /servers/{id}/renew`.
+Renewals work the same way through `POST /servers/{id}/renew`. Plan changes are a `plan` order through
+`POST /servers/{id}/plan`; they send no `expectedTotal`, because the estimate is prorated with plan-level prices.
 
 ## Test
 
@@ -98,8 +104,9 @@ Renewals work the same way through `POST /servers/{id}/renew`.
 
 The tests run the site against a fake API. They cover: signup creates the Zero-Bot customer; the catalog keeps to your
 tiers; a buy that times out is retried with the same key and done once; a refusal fails the order; an in-flight answer
-waits; a form without its token is refused; `/sso/panel` signs in only a signed-in customer; and a webhook is checked
-and acted on once.
+waits; a form without its token is refused; `/sso/panel` signs in only a signed-in customer; a webhook is checked and
+acted on once, and every event type is logged; a server page shows only its owner's server and its actions call the API;
+a plan change is a paid order done once; the account edit updates Zero-Bot and the local email.
 
 ## Files
 
@@ -117,10 +124,11 @@ starter/orders.py     orders, payment stub, fulfilment and retries
 starter/sync.py       the periodic full sync
 starter/routes/       one module per feature:
   auth.py             signup, login, logout
+  account.py          /account (view and edit the customer's details)
   panel.py            /sso/panel
-  shop.py             home, order, pay, renew
+  shop.py             home, order, pay, server page and its actions, renew
   webhooks.py         /webhooks/zero-bot
-templates/            the pages
+templates/            the pages (home, order, pay, server, account, login, signup)
 test_starter.py       tests against a fake API
 ```
 
