@@ -18,7 +18,7 @@
     {% for c in rows %}
       <tr>
         <td>{{ c.id }}</td>
-        <td>{{ c.email or "" }}{% if c.has_account %} <span class="muted">(site account)</span>{% endif %}</td>
+        <td>{{ c.email or "" }}{% if c.has_account %} <span class="muted">(site account)</span>{% endif %}{% if c.reset_requested %} <span class="ok">(reset requested)</span>{% endif %}</td>
         <td>{{ c.username or "" }}</td>
         <td>{{ c.firstName or "" }} {{ c.lastName or "" }}</td>
         <td>{{ c.servers if c.servers is defined else "" }}</td>

@@ -22,7 +22,7 @@ from fastapi import APIRouter, Depends, Form, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
 import zb
-from starter import catalog, servers
+from starter import auth, catalog, servers
 from starter.admin import admin_page, back, check_csrf, require_admin
 from starter.db import db
 
@@ -30,9 +30,11 @@ router = APIRouter(prefix="/shop", dependencies=[Depends(require_admin)])
 log = logging.getLogger("starter")
 
 
-def _local_customer_ids() -> set[int]:
+def _local_customers() -> dict[int, int]:
+    """zb_customer_id -> reset_requested_at (0 if none) for accounts here."""
     with closing(db()) as c:
-        return {r[0] for r in c.execute("SELECT zb_customer_id FROM users")}
+        return {r["zb_customer_id"]: r["reset_requested_at"] or 0
+                for r in c.execute("SELECT zb_customer_id, reset_requested_at FROM users")}
 
 
 def _drop_sessions(customer_id: int):
@@ -49,6 +51,7 @@ def _drop_customer(customer_id: int):
                   (customer_id,))
         c.execute("DELETE FROM users WHERE zb_customer_id = ?", (customer_id,))
         c.commit()
+    auth.clear_reset(customer_id)
 
 
 def _refresh(server_id: int):
@@ -180,9 +183,10 @@ def customers_page(request: Request, before: str = "", q: str = ""):
         error = error or e.message
     # Mark which Zero-Bot customers have an account here, so the admin knows
     # whether a login on this site exists (separate from the Zero-Bot one).
-    local = _local_customer_ids()
+    local = _local_customers()
     for row in rows:
         row["has_account"] = row.get("id") in local
+        row["reset_requested"] = bool(local.get(row.get("id")))
     return admin_page(request, "shop_customers.html", rows=rows, next_before=next_before, before=before,
                       q=q, ok=request.query_params.get("ok", ""), error=error)
 
@@ -239,8 +243,10 @@ def invite_customer(request: Request, customer_id: int, csrf_admin: str = Form("
         data, _ = zb.call("POST", f"/customers/{customer_id}/invite", {})
     except zb.ZBError as e:
         return back("/shop/customers", error=e.message)
+    link = data.get("setPasswordLink") or ""
+    auth.remember_invite(link, customer_id)
     return admin_page(request, "shop_invite.html", customer_id=customer_id,
-                      link=data.get("setPasswordLink") or "",
+                      link=link,
                       expires_at=data.get("setPasswordLinkExpiresAt") or "")
 
 

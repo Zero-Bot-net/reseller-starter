@@ -5,6 +5,6 @@
   <p>Give this one-time link to customer #{{ customer_id }}:</p>
   <p><code>{{ link }}</code></p>
   {% if expires_at %}<p class="muted">The link expires at {{ expires_at }}.</p>{% endif %}
-  <p class="muted">This link sets a password on the customer's Zero-Bot account (panel/dashboard); their login on this site is separate.</p>
+  <p class="muted">The link opens this site's set-password page. It sets the customer's Zero-Bot password (panel/dashboard) and, if they have an account here, their login password on this site too. A newer link replaces the old one.</p>
 </div>
 {% endblock %}

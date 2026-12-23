@@ -9,7 +9,8 @@ from starter import config
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, pw_hash TEXT NOT NULL,
-  zb_customer_id INTEGER UNIQUE NOT NULL, created_at INTEGER NOT NULL);
+  zb_customer_id INTEGER UNIQUE NOT NULL, created_at INTEGER NOT NULL,
+  reset_requested_at INTEGER);
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, csrf TEXT NOT NULL, expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS orders (
@@ -24,6 +25,8 @@ CREATE TABLE IF NOT EXISTS servers (
 CREATE TABLE IF NOT EXISTS webhook_seen (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS pending_customers (
   zb_customer_id INTEGER PRIMARY KEY, email TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS password_resets (
+  token_hash TEXT PRIMARY KEY, zb_customer_id INTEGER NOT NULL, created_at INTEGER NOT NULL);
 """
 
 
@@ -42,6 +45,10 @@ def init_db():
             pass  # already there
         try:  # a database made before PayStation payments
             _c.execute("ALTER TABLE orders ADD COLUMN pay_ref TEXT NOT NULL DEFAULT ''")
+        except sqlite3.OperationalError:
+            pass  # already there
+        try:  # a database made before forgot-password
+            _c.execute("ALTER TABLE users ADD COLUMN reset_requested_at INTEGER")
         except sqlite3.OperationalError:
             pass  # already there
         _c.commit()

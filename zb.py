@@ -13,6 +13,8 @@ import time
 import httpx
 
 API = os.environ.get("ZB_API", "https://zero-bot.net/api/reseller/v1").rstrip("/")
+# Where Zero-Bot's auth API lives: the reseller API's site unless told otherwise.
+SITE = os.environ.get("ZB_SITE", "").rstrip("/") or API.split("/api/", 1)[0]
 
 
 class ZBError(Exception):
@@ -48,6 +50,25 @@ def call(method: str, path: str, body=None, idempotency_key: str | None = None, 
 
 def get(path: str, **params):
     return call("GET", path, params=params or None)[0]
+
+
+def reset_password(token: str, new_password: str):
+    """Finish a set-password link the reseller API made for a customer.
+    Zero-Bot's own auth API checks the token and sets the password (and the
+    panel's copy); its message comes back as ZBError."""
+    try:
+        r = httpx.post(SITE + "/api/auth/reset-password",
+                       json={"token": token, "newPassword": new_password}, timeout=30)
+    except httpx.HTTPError as e:
+        raise ZBError(502, "Zero-Bot did not answer. Try again in a moment.") from e
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    if r.status_code >= 400:
+        msg = data.get("message") if isinstance(data, dict) else None
+        raise ZBError(r.status_code, msg or r.reason_phrase)
+    return data
 
 
 def all_pages(path: str, page: int = 100, **params):

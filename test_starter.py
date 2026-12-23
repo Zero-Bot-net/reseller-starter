@@ -83,6 +83,13 @@ class FakeZB:
              "deliveredAt": None}]
         self.panel_domain = {"host": "", "status": "", "checkedAt": None, "cname": "panels.zero-bot.net",
                              "proofUrl": ""}
+        self.reset_calls = []
+
+    def reset_password(self, token, new_password):
+        self.reset_calls.append((token, new_password))
+        if not any(token == f"inv{c['id']}" for c in self.customers):
+            raise zb.ZBError(400, "Invalid or expired reset token")
+        return {"message": "Password updated successfully. You can now log in."}
 
     def __call__(self, method, path, body=None, idempotency_key=None, params=None):
         self.calls.append((method, path, body, idempotency_key, params))
@@ -133,7 +140,7 @@ class FakeZB:
             cid = int(path.split("/")[2])
             if not any(c["id"] == cid for c in self.customers):
                 raise zb.ZBError(404, "Customer not found")
-            return {"setPasswordLink": f"https://zero-bot.net/set-password?token=inv{cid}",
+            return {"setPasswordLink": f"https://shop.example.com/auth/reset-password?token=inv{cid}",
                     "setPasswordLinkExpiresAt": "2031-01-01T00:00:00Z"}, {}
         if method == "DELETE" and path.startswith("/customers/"):
             cid = int(path.split("/")[2])
@@ -285,6 +292,7 @@ class FakeZB:
 def fake(monkeypatch):
     f = FakeZB()
     monkeypatch.setattr(zb, "call", f)
+    monkeypatch.setattr(zb, "reset_password", f.reset_password)
     return f
 
 
@@ -1048,9 +1056,9 @@ def test_shop_admin_invite_and_delete_clean_up_local_accounts(fake, monkeypatch)
     token = admin_csrf(c)
     r = c.post(f"/shop/customers/{cid}/invite", data={"csrf_admin": token})
     assert r.status_code == 200
-    assert f"https://zero-bot.net/set-password?token=inv{cid}" in r.text
+    assert f"https://shop.example.com/auth/reset-password?token=inv{cid}" in r.text
     assert "<code>" in r.text and "2031-01-01" in r.text
-    assert "Zero-Bot account" in r.text and "separate" in r.text
+    assert "set-password page" in r.text and "login password on this site too" in r.text
     assert ("POST", f"/customers/{cid}/invite") in [x[:2] for x in fake.calls]
     with starter.closing(starter.db()) as d:
         uid = d.execute("SELECT id FROM users WHERE zb_customer_id = ?", (cid,)).fetchone()[0]
@@ -2080,3 +2088,136 @@ def test_paystation_duplicate_checkout_keeps_the_reference_and_points_to_check_p
     assert len(inits) == 2 and inits[1][1]["invoice_number"] == ref
     with starter.closing(starter.db()) as d:
         assert d.execute("SELECT status FROM orders WHERE id = ?", (oid,)).fetchone()[0] == "unpaid"
+
+
+def test_reset_password_link_sets_zero_bot_and_this_sites_password(fake, monkeypatch):
+    c = signed_in("resetme@example.com")
+    cid = customer_id_of("resetme@example.com")
+    admin = admin_client(monkeypatch)
+    token_admin = admin_csrf(admin)
+    r = admin.post(f"/shop/customers/{cid}/invite", data={"csrf_admin": token_admin})
+    assert r.status_code == 200 and f"token=inv{cid}" in r.text
+    anon = TestClient(starter.app, follow_redirects=False)
+    # No token: back to login.
+    r = anon.get("/auth/reset-password")
+    assert r.status_code == 303 and r.headers["location"] == "/login"
+    # The link opens the page with the token kept in the form.
+    r = anon.get(f"/auth/reset-password?token=inv{cid}")
+    assert r.status_code == 200 and 'name="token" value="inv' + str(cid) + '"' in r.text
+    # Short or mismatched passwords never reach Zero-Bot.
+    r = anon.post("/auth/reset-password", data={"token": f"inv{cid}", "password": "short",
+                                                "password2": "short"})
+    assert r.status_code == 200 and "at least 10 characters" in r.text and not fake.reset_calls
+    r = anon.post("/auth/reset-password", data={"token": f"inv{cid}", "password": "longenough1",
+                                                "password2": "longenough2"})
+    assert r.status_code == 200 and "two passwords are different" in r.text and not fake.reset_calls
+    # The same password sets the Zero-Bot account and this site's login.
+    new_pw = "brand new secret 42"
+    r = anon.post("/auth/reset-password", data={"token": f"inv{cid}", "password": new_pw,
+                                                "password2": new_pw})
+    assert r.status_code == 303 and r.headers["location"] == "/login?reset=1"
+    assert fake.reset_calls == [(f"inv{cid}", new_pw)]
+    page = anon.get("/login?reset=1").text
+    assert "Password updated. Sign in with your new password." in page
+    # Old session is signed out; old password refused; new password works.
+    assert c.get("/", follow_redirects=False).status_code == 303
+    bad = TestClient(starter.app, follow_redirects=False).post(
+        "/login", data={"email": "resetme@example.com", "password": "correct horse battery"})
+    assert bad.status_code == 200 and "Wrong email or password." in bad.text
+    good = TestClient(starter.app, follow_redirects=False).post(
+        "/login", data={"email": "resetme@example.com", "password": new_pw})
+    assert good.status_code == 303 and good.headers["location"] == "/"
+    # The token mapping is spent; a second use hits Zero-Bot (which would
+    # refuse the old token) without touching local passwords.
+    r = anon.post("/auth/reset-password", data={"token": f"inv{cid}", "password": new_pw,
+                                                "password2": new_pw})
+    assert r.status_code == 303
+    with starter.closing(starter.db()) as d:
+        assert not d.execute("SELECT 1 FROM password_resets WHERE zb_customer_id = ?", (cid,)).fetchone()
+
+
+def test_reset_password_bad_token_shows_zero_bot_message_and_keeps_local_password(fake):
+    c = signed_in("badreset@example.com")
+    cid = customer_id_of("badreset@example.com")
+    anon = TestClient(starter.app, follow_redirects=False)
+    # A token this site never issued passes through to Zero-Bot, whose
+    # refusal is shown; the local account stays as it was.
+    r = anon.post("/auth/reset-password", data={"token": "not-a-real-token", "password": "longenough1",
+                                                "password2": "longenough1"})
+    assert r.status_code == 200 and "Invalid or expired reset token" in r.text
+    assert fake.reset_calls == [("not-a-real-token", "longenough1")]
+    assert TestClient(starter.app, follow_redirects=False).post(
+        "/login", data={"email": "badreset@example.com", "password": "correct horse battery"}
+    ).status_code == 303
+
+
+def test_reset_password_for_a_customer_with_no_local_account_still_works(fake, monkeypatch):
+    fake.customers.append({"id": 7777, "email": "remote@example.com", "username": "remote",
+                           "firstName": "R", "lastName": "M", "servers": 0, "suspended": False,
+                           "createdAt": datetime.now(timezone.utc).isoformat()})
+    admin = admin_client(monkeypatch)
+    token_admin = admin_csrf(admin)
+    r = admin.post("/shop/customers/7777/invite", data={"csrf_admin": token_admin})
+    assert r.status_code == 200 and "token=inv7777" in r.text
+    anon = TestClient(starter.app, follow_redirects=False)
+    r = anon.post("/auth/reset-password", data={"token": "inv7777", "password": "longenough1",
+                                                "password2": "longenough1"})
+    assert r.status_code == 303 and r.headers["location"] == "/login?reset=1"
+    assert fake.reset_calls == [("inv7777", "longenough1")]
+    with starter.closing(starter.db()) as d:
+        assert not d.execute("SELECT 1 FROM users WHERE email = 'remote@example.com'").fetchone()
+
+
+def test_forgot_password_flags_the_account_for_the_shop(fake, monkeypatch):
+    signed_in("forgot@example.com")
+    cid = customer_id_of("forgot@example.com")
+    anon = TestClient(starter.app, follow_redirects=False)
+    page = anon.get("/login").text
+    assert 'href="/forgot-password"' in page
+    assert anon.get("/forgot-password").status_code == 200
+    r = anon.post("/forgot-password", data={"email": "forgot@example.com"})
+    assert r.status_code == 200 and "the shop has been told" in r.text
+    with starter.closing(starter.db()) as d:
+        row = d.execute("SELECT reset_requested_at FROM users WHERE email = 'forgot@example.com'").fetchone()
+        assert row["reset_requested_at"]
+    # Unknown email gets the same answer and writes nothing.
+    r = anon.post("/forgot-password", data={"email": "nobody@example.com"})
+    assert r.status_code == 200 and "the shop has been told" in r.text
+    with starter.closing(starter.db()) as d:
+        assert not d.execute("SELECT 1 FROM users WHERE email = 'nobody@example.com'").fetchone()
+    # The shop admin sees the request on the customers page.
+    admin = admin_client(monkeypatch)
+    page = admin.get("/shop/customers").text
+    assert "forgot@example.com" in page and "(reset requested)" in page
+    # Invite clears the flag only once the customer completes the reset; a
+    # fresh invite's link works and the reset clears the flag.
+    token = admin_csrf(admin)
+    r = admin.post(f"/shop/customers/{cid}/invite", data={"csrf_admin": token})
+    assert "token=inv%d" % cid in r.text
+    anon.post("/auth/reset-password", data={"token": f"inv{cid}", "password": "longenough1",
+                                            "password2": "longenough1"})
+    with starter.closing(starter.db()) as d:
+        assert d.execute("SELECT reset_requested_at FROM users WHERE email = 'forgot@example.com'").fetchone()[0] is None
+    assert "(reset requested)" not in admin.get("/shop/customers").text
+
+
+def test_zb_reset_password_posts_the_token_to_zero_bot(monkeypatch):
+    calls = {}
+
+    class R:
+        status_code = 400
+        reason_phrase = "Bad Request"
+
+        def json(self):
+            return {"message": "Invalid or expired reset token"}
+
+    def post(url, json=None, timeout=None):
+        calls.update(url=url, json=json, timeout=timeout)
+        return R()
+
+    monkeypatch.setattr(zb.httpx, "post", post)
+    with pytest.raises(zb.ZBError) as e:
+        zb.reset_password("tok", "longenough1")
+    assert e.value.status == 400 and "Invalid or expired reset token" in e.value.message
+    assert calls["url"] == "https://zero-bot.net/api/auth/reset-password"
+    assert calls["json"] == {"token": "tok", "newPassword": "longenough1"}

@@ -5,6 +5,7 @@ import hmac
 import re
 import secrets
 from contextlib import closing
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 from fastapi import Request
@@ -96,3 +97,52 @@ def adopt_pending(email: str):
             return row
         forget_pending(cid)
     return None
+
+
+def token_from_link(link: str) -> str:
+    """The ?token= from a reseller-issued set-password link, or ''."""
+    try:
+        q = urlparse(link or "").query
+    except ValueError:
+        return ""
+    return (parse_qs(q).get("token") or [""])[0]
+
+
+def remember_invite(link: str, customer_id: int):
+    """Remember the token of a set-password link this desk just made, so
+    when the customer follows it this site can set its own login password
+    too. The link itself only names the Zero-Bot account; one per customer
+    (a new link replaces the previous one)."""
+    token = token_from_link(link)
+    if not token:
+        return
+    h = hashlib.sha256(token.encode()).hexdigest()
+    with closing(db()) as c:
+        c.execute("DELETE FROM password_resets WHERE zb_customer_id = ?", (customer_id,))
+        c.execute("INSERT INTO password_resets (token_hash, zb_customer_id, created_at) VALUES (?, ?, ?)",
+                  (h, customer_id, now()))
+        c.commit()
+
+
+def complete_reset(token: str, new_password: str) -> bool:
+    """After Zero-Bot accepted the token: if this site's desk issued it, set
+    the same customer's login password here and sign out old sessions."""
+    h = hashlib.sha256((token or "").encode()).hexdigest()
+    with closing(db()) as c:
+        row = c.execute("SELECT zb_customer_id FROM password_resets WHERE token_hash = ?", (h,)).fetchone()
+        if not row:
+            return False
+        u = c.execute("SELECT id FROM users WHERE zb_customer_id = ?", (row["zb_customer_id"],)).fetchone()
+        if u:
+            c.execute("UPDATE users SET pw_hash = ?, reset_requested_at = NULL WHERE id = ?",
+                      (hash_password(new_password), u["id"]))
+            c.execute("DELETE FROM sessions WHERE user_id = ?", (u["id"],))
+        c.execute("DELETE FROM password_resets WHERE zb_customer_id = ?", (row["zb_customer_id"],))
+        c.commit()
+        return bool(u)
+
+
+def clear_reset(customer_id: int):
+    with closing(db()) as c:
+        c.execute("DELETE FROM password_resets WHERE zb_customer_id = ?", (customer_id,))
+        c.commit()
