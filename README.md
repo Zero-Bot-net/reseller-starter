@@ -29,6 +29,7 @@ Keep these when you change it:
 | What is on sale | `/order` (and the admin's `/shop/buy`) list only server plans of your allowed tiers (`planType: "server"`, so app plans are left out, and retiring plans with `retireAt` are off sale), the server types (eggs) and the sellable locations (nodes) of those tiers, with a node's monthly surcharge shown. The "from" and "up to" quotes are the real node prices (exact or location percent). An order whose plan, egg and location do not go together is refused with Zero-Bot's own message before any order is made or charged. Renewing reads the server fresh from the API, never this site's cache. |
 | Shop admin | `/shop` is a small desk for the reseller, behind HTTP Basic (`SHOP_ADMIN_PASSWORD`; off, 404, until it is set; non-ASCII credentials are a 401, not an error): the wallet and tenant, customers (suspend, invite, delete), servers (suspend, auto-renew, panel access, delete, renew one cycle, change plan with `expectedTotal`), buying a server for a customer through the reseller API (with `expectedTotal` and an `Idempotency-Key`), wallet transactions, webhook deliveries (test, retry) and the brand / panel-domain settings. Its forms use their own CSRF cookie. A charging form keeps its same `Idempotency-Key` across every error page (validation, 4xx, 5xx, timeout) until a success, so a retry cannot charge twice; an unrecognised key is replaced with a fresh one. |
 | Signup | This site remembers each Zero-Bot customer its own signup just made until the local account is saved; a 409 on a later signup adopts only such a pending customer (matched email, no servers, at most an hour old) and never one made elsewhere, such as from the dashboard. |
+| Password reset | The shop's desk gets a set-password link from the reseller API (`POST /customers/{id}/invite`, also on a customer's create) and passes it on: it opens `/auth/reset-password?token=…` here, which verifies the token at Zero-Bot's auth API and sets the customer's Zero-Bot (panel) password. For a link made from `/shop/customers` the same customer's login password on this site is set to the same new password and their old sessions are signed out. `/forgot-password` flags the account so the desk shows `(reset requested)`; Zero-Bot mails reseller customers nothing, so the shop sends the link itself. |
 | Panel sign-in | The game panel sends a signed-out customer to `/sso/panel`. This site checks who they are and asks Zero-Bot for a one-use sign-in link. |
 | Staying in step | Webhooks (`/webhooks/zero-bot`, signature checked, each event acted on once), plus a full sync every `SYNC_MINUTES`. Every event type is handled: the cache is refreshed for any event with `data.serverId`; `wallet.low_balance`, `server.auto_renew_failed` and `server.expired` log a warning; `ping` logs the test webhook. |
 
@@ -49,7 +50,7 @@ Keep these when you change it:
   customer. A 5xx (Cloudflare's 52x too), 408 or 429 doesn't say whether you were charged: the order stays `paid` and the
   sync retries it with the same key. One still not settled 20 hours after its first try goes to `check` (the key lives 24
   hours). Look at `GET /transactions` before you refund or finish it.
-- The look, emails to your customers, password reset, and anything else a shop needs.
+- The look, emails to your customers (reset links are passed on by hand from `/shop` until you add mail), and anything else a shop needs.
 
 ## Run it
 
@@ -84,6 +85,7 @@ For real use, put it behind https (nginx, Caddy). Then, in the Zero-Bot dashboar
 |---|---|---|
 | `ZB_KEY` | your reseller API key (`zbr_…`) | required |
 | `ZB_API` | the API's address | `https://zero-bot.net/api/reseller/v1` |
+| `ZB_SITE` | the Zero-Bot site for auth calls (reset-password); default is `ZB_API`'s site | derived |
 | `ZB_WEBHOOK_SECRET` | the webhook's secret; without it every webhook is refused | empty |
 | `SITE_NAME` | your shop's name | `My Hosting` |
 | `SHOP_ADMIN_USER` | the `/shop` admin desk's Basic-auth user | `admin` |
@@ -162,7 +164,10 @@ before it is made; a buy that times out is retried with the same key and done on
 instead of failing; a refusal fails the order; an in-flight answer
 waits; a form without its token is refused; `/sso/panel` signs in only a signed-in customer; a webhook is checked and
 acted on once, and every event type is logged; a server page shows only its owner's server and its actions call the API;
-a plan change is a paid order done once; the account edit updates Zero-Bot and the local email; the shop admin desk is
+a plan change is a paid order done once; the account edit updates Zero-Bot and the local email; a `/shop` invite link's
+token sets both the Zero-Bot password and this site's login once (old sessions signed out, a short or mismatched
+password never reaches Zero-Bot, a bad token shows Zero-Bot's message), `/forgot-password` flags the desk and the reset
+auth call posts to Zero-Bot's auth API; the shop admin desk is
 404 without a password, 401 without Basic auth, refuses forms without its CSRF token, and its customer/server actions
 call the API and clean up local sessions, users and cached rows; the shop admin buys a server for a customer
 (plan, egg, node, cycles, `expectedTotal`, idempotency key) and renews or changes plan from the server page (allowed
